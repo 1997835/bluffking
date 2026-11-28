@@ -844,8 +844,8 @@ impl GameHand {
     }
 
     /// Apply a single accepted insurance quote without changing any pot award.
-    /// An uncovered host payment is recorded as automatic funding, so the
-    /// host's economic loss includes the shortage even with a zero stack.
+    /// An uncovered payment is funded from the payer's wallet. This also
+    /// honors a quoted premium when rake reduces a tied buyer's pot award.
     pub fn apply_host_insurance(
         &mut self,
         result: &mut HandResult,
@@ -875,15 +875,14 @@ impl GameHand {
             insurance.host_topup = payment.saturating_sub(host_stack);
             (buyer_end, host_stack.saturating_sub(payment))
         } else {
-            let (Some(buyer_end), Some(host_end)) = (
-                buyer_stack.checked_sub(insurance.premium),
-                host_stack
-                    .checked_add(insurance.premium)
-                    .filter(|&v| i32::try_from(v).is_ok()),
-            ) else {
+            let Some(host_end) = host_stack
+                .checked_add(insurance.premium)
+                .filter(|&v| i32::try_from(v).is_ok())
+            else {
                 return false;
             };
-            (buyer_end, host_end)
+            insurance.buyer_topup = insurance.premium.saturating_sub(buyer_stack);
+            (buyer_stack.saturating_sub(insurance.premium), host_end)
         };
         result.final_stacks.insert(buyer, buyer_end);
         result.final_stacks.insert(host, host_end);
@@ -1704,6 +1703,7 @@ mod premium_bounty_tests {
             premium: 5,
             payout: 40,
             host_topup: 0,
+            buyer_topup: 0,
         };
 
         assert!(hand.apply_host_insurance(&mut result, contract));
@@ -1719,6 +1719,28 @@ mod premium_bounty_tests {
             Some(EngineEvent::HandFinished { result: queued })
                 if queued.host_insurance == result.host_insurance
         ));
+    }
+
+    #[test]
+    fn insurance_preserves_the_quoted_premium_when_rake_reduces_the_tied_award() {
+        let (mut hand, mut result) =
+            fixture(["Ah", "Ad"], ["As", "Kc", "2s", "3d", "4c"]);
+        result.final_stacks = HashMap::from([(1, 45), (2, 45)]);
+        assert!(hand.apply_host_insurance(
+            &mut result,
+            HostInsurance {
+                host: PlayerId(2),
+                buyer: PlayerId(1),
+                outs: 12,
+                odds_tenths: 20,
+                premium: 50,
+                payout: 0,
+                host_topup: 0,
+                buyer_topup: 0,
+            },
+        ));
+        assert_eq!(result.final_stacks, HashMap::from([(1, 0), (2, 95)]));
+        assert_eq!(result.insurance_topup(1), 5);
     }
 
     #[test]

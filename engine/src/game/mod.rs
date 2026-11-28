@@ -269,9 +269,21 @@ pub struct HostInsurance {
     pub payout: u32,
     /// Automatic funding for the part of the net payout beyond the host stack.
     pub host_topup: u32,
+    /// Automatic funding for a premium that exceeds the buyer's net payout.
+    pub buyer_topup: u32,
 }
 
 impl HostInsurance {
+    pub fn topup_for(self, player: u64) -> u32 {
+        if player == self.host.inner() {
+            self.host_topup
+        } else if player == self.buyer.inner() {
+            self.buyer_topup
+        } else {
+            0
+        }
+    }
+
     pub fn delta_for(self, player: u64) -> i64 {
         let buyer_delta = i64::from(self.payout) - i64::from(self.premium);
         if player == self.buyer.inner() {
@@ -287,8 +299,7 @@ impl HostInsurance {
 impl HandResult {
     pub fn insurance_topup(&self, player: u64) -> u64 {
         self.host_insurance
-            .filter(|insurance| insurance.host.inner() == player)
-            .map_or(0, |insurance| u64::from(insurance.host_topup))
+            .map_or(0, |insurance| u64::from(insurance.topup_for(player)))
     }
 
     pub fn settlement_topup(&self, player: u64) -> u64 {
