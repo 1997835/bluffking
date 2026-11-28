@@ -666,6 +666,7 @@ pub enum BlindInjectError {
 
 mod actions;
 mod pots;
+pub mod rake;
 mod start;
 mod streets;
 
