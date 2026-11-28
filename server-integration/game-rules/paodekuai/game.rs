@@ -40,6 +40,9 @@ pub struct Match {
     pub hands: [Vec<Card>; SEATS],
     pub last: Option<Play>,
     pub passed: Option<usize>,
+    /// Earlier plays in this trick. The active play is stored in `last`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prior_plays: Option<[Option<Play>; SEATS]>,
     pub opening: bool,
     pub bombs: [i32; SEATS],
     pub auto: [bool; SEATS],
@@ -62,6 +65,7 @@ impl Match {
             hands: Default::default(),
             last: None,
             passed: None,
+            prior_plays: None,
             opening: true,
             bombs: [0; SEATS],
             auto: [false; SEATS],
@@ -94,6 +98,7 @@ impl Match {
         );
         self.last = None;
         self.passed = None;
+        self.prior_plays = None;
         self.bombs = [0; SEATS];
         self.between_rounds = false;
         self.changed_hand = None;
@@ -107,6 +112,25 @@ impl Match {
 
     pub fn counts(&self) -> [usize; SEATS] {
         self.hands.each_ref().map(Vec::len)
+    }
+
+    pub fn remaining_ranks(&self) -> [u8; 13] {
+        // The whole 48-card deck was dealt, so these totals equal the
+        // original deck minus the public plays, pooled across all seats.
+        let mut counts = [0; 13];
+        for card in self.hands.iter().flatten() {
+            counts[usize::from(card.0 >> 2)] += 1;
+        }
+        counts
+    }
+
+    pub fn table_plays(&self) -> [Option<&Play>; SEATS] {
+        std::array::from_fn(|seat| {
+            self.last
+                .as_ref()
+                .filter(|play| play.seat == seat)
+                .or_else(|| self.prior_plays.as_ref()?.get(seat)?.as_ref())
+        })
     }
 
     pub fn totals(&self) -> [i32; SEATS] {
@@ -129,6 +153,13 @@ impl Match {
             opening: self.opening,
             next_single: self.hands[next(self.turn)].len() == 1,
         }
+    }
+
+    pub fn must_pass(&self) -> bool {
+        !self.finished()
+            && !self.between_rounds
+            && self.last.is_some()
+            && self.decision().suggestion().is_none()
     }
 
     pub fn hint(&self, seat: usize) -> Option<Vec<Card>> {
@@ -198,11 +229,16 @@ impl Match {
                 self.hands[seat].retain(|card| cards.binary_search(card).is_err());
                 self.opening = false;
                 self.passed = None;
-                self.last = Some(Play {
+                let previous = self.last.replace(Play {
                     seat,
                     cards,
                     pattern,
                 });
+                if let Some(previous) = previous {
+                    let previous_seat = previous.seat;
+                    self.prior_plays.get_or_insert_with(Default::default)[previous_seat] =
+                        Some(previous);
+                }
                 if pattern.kind == Kind::Bomb {
                     for (i, score) in self.bombs.iter_mut().enumerate() {
                         *score += if i == seat { 10 } else { -5 };
@@ -219,6 +255,7 @@ impl Match {
                 }
                 if self.passed.is_some() {
                     self.last = None;
+                    self.prior_plays = None;
                 }
                 self.passed = Some(seat);
                 None
@@ -261,6 +298,17 @@ impl Match {
             || self.results.iter().any(|row| row.winner >= SEATS)
             || self.last.as_ref().is_some_and(|play| {
                 play.seat >= SEATS || play.cards.iter().any(|&c| !rules::in_deck(c))
+            })
+            || self.prior_plays.as_ref().is_some_and(|plays| {
+                self.last.is_none()
+                    || plays.iter().enumerate().any(|(seat, play)| {
+                        play.as_ref().is_some_and(|play| {
+                            play.seat != seat
+                                || play.cards.is_empty()
+                                || play.cards.len() > HAND_SIZE
+                                || play.cards.iter().any(|&card| !rules::in_deck(card))
+                        })
+                    })
             })
             || self.passed.is_some_and(|seat| seat >= SEATS)
             || self.between_rounds && (self.results.is_empty() || self.finished())
