@@ -295,7 +295,7 @@ pub fn observe_share(game: Game, beans: bool, line: u8, user: Uuid, seats: usize
 /// Per-event decay of a rate cell: a memory of about thirty decisions, so a
 /// player's habit shows within an evening and a change of habit within the
 /// next one.
-const RATE_DECAY: f64 = 0.97;
+pub(crate) const RATE_DECAY: f64 = 0.97;
 
 /// Record one decision of a human that either took a given action (`hit`)
 /// or not, against a baseline frequency of one in `per`: a share cell over
