@@ -46,7 +46,7 @@ use super::DecisionContext;
 use crate::bot_adapt::{Game, Observation, Outcome};
 use engine::{PlayerAction, PlayerId, Street, StreetActionFact};
 use rand::{rngs::StdRng, Rng, RngCore, SeedableRng};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 const PREFLOP_OPEN_3BB: u8 = 0;
@@ -303,6 +303,9 @@ pub struct HumanResult {
     pub start: u32,
     pub end: i64,
     pub awarded: u32,
+    /// Pot winnings above their expectation over an automatic runout
+    /// ([`runout_luck`]); 0 when betting reached the river or nobody showed.
+    pub luck: f64,
 }
 
 /// One dealt bot's settled chips.
@@ -311,6 +314,148 @@ pub struct BotResult {
     pub start: u32,
     pub end: i64,
     pub awarded: u32,
+    /// As [`HumanResult::luck`].
+    pub luck: f64,
+}
+
+/// Boards sampled to price a preflop runout; flop and turn runouts are
+/// enumerated exactly (at most 1,081 and 46 boards).
+const RUNOUT_SAMPLES: usize = 1000;
+
+/// Each showdown player's pot winnings minus their expected winnings over the
+/// cards dealt after the betting ended, for a hand whose last wager came
+/// before the river. A called pre-river all-in is decided by the runout, not
+/// by the line: learning from the realised result read a wide shover who
+/// sometimes outdrew a bot's better hand as a value line (`ContestedWon`
+/// counts a win only, `ContestedLost` nothing), so the bots folded more
+/// against exactly the players whose called shoves lose money. The lines are
+/// judged on the equity each player had when the cards were all in.
+/// Settlement-time only, from showdown cards that are public by then; never
+/// used by a decision. Bounded: one evaluation per board and showdown player.
+pub fn runout_luck(
+    result: &engine::HandResult,
+    streets: &[(Street, Vec<StreetActionFact>)],
+) -> HashMap<u64, f64> {
+    let mut luck = HashMap::new();
+    let Some(last) = streets.iter().rposition(|(_, facts)| !facts.is_empty()) else {
+        return luck;
+    };
+    let known = match streets[last].0 {
+        Street::Preflop => 0,
+        Street::Flop => 3,
+        Street::Turn => 4,
+        Street::River => return luck,
+    };
+    let board = result.board.all_cards();
+    let players: Vec<(u64, engine::HoleCards)> = result
+        .showdown
+        .iter()
+        .map(|entry| (entry.player_id.inner(), entry.hole_cards))
+        .collect();
+    let pots: Vec<(f64, Vec<usize>)> = result
+        .pots
+        .iter()
+        .filter(|pot| !pot.is_refund)
+        .map(|pot| {
+            let contenders = players
+                .iter()
+                .enumerate()
+                .filter(|(_, (id, _))| pot.eligible_player_ids.iter().any(|p| p.inner() == *id))
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            (f64::from(pot.amount.0), contenders)
+        })
+        .filter(|(amount, contenders)| *amount > 0.0 && !contenders.is_empty())
+        .collect();
+    if players.len() < 2 || board.len() != 5 || pots.is_empty() {
+        return luck;
+    }
+    let card_bit = |c: engine::Card| 1u64 << (c.rank as u8 * 4 + c.suit as u8);
+    let dead = players
+        .iter()
+        .flat_map(|(_, h)| [h.card1, h.card2])
+        .chain(
+            result
+                .folded_hole_cards
+                .values()
+                .flat_map(|h| [h.card1, h.card2]),
+        )
+        .chain(board[..known].iter().copied())
+        .fold(0u64, |m, c| m | card_bit(c));
+    let deck: Vec<engine::Card> = engine::Rank::ALL
+        .iter()
+        .flat_map(|&r| {
+            engine::Suit::ALL
+                .iter()
+                .map(move |&s| engine::Card::new(r, s))
+        })
+        .filter(|c| dead & card_bit(*c) == 0)
+        .collect();
+    let mut expected = vec![0.0; players.len()];
+    let mut boards = 0usize;
+    let mut settle = |rest: &[engine::Card]| {
+        let cards: Vec<engine::Card> = board[..known].iter().chain(rest).copied().collect();
+        let full = engine::BoardCards {
+            flop: Some([cards[0], cards[1], cards[2]]),
+            turn: Some(cards[3]),
+            river: Some(cards[4]),
+        };
+        let be = engine::eval::board_eval(&full);
+        let ranks: Vec<_> = players
+            .iter()
+            .map(|(_, hole)| engine::eval::rank_with_board(&be, hole))
+            .collect();
+        for (amount, contenders) in &pots {
+            let Some(best) = contenders.iter().map(|&i| ranks[i]).max() else {
+                continue;
+            };
+            let winners: Vec<usize> = contenders
+                .iter()
+                .copied()
+                .filter(|&i| ranks[i] == best)
+                .collect();
+            for i in &winners {
+                expected[*i] += amount / winners.len() as f64;
+            }
+        }
+        boards += 1;
+    };
+    match 5 - known {
+        1 => deck.iter().for_each(|&c| settle(&[c])),
+        2 => {
+            for (i, &a) in deck.iter().enumerate() {
+                for &b in &deck[i + 1..] {
+                    settle(&[a, b]);
+                }
+            }
+        }
+        _ => {
+            let mut rng = StdRng::seed_from_u64(0x5255_4e4f_5554);
+            let mut deck = deck;
+            for _ in 0..RUNOUT_SAMPLES {
+                for k in 0..5 {
+                    let j = rng.gen_range(k..deck.len());
+                    deck.swap(k, j);
+                }
+                settle(&deck[..5]);
+            }
+        }
+    }
+    if boards == 0 {
+        return luck;
+    }
+    for (i, (id, _)) in players.iter().enumerate() {
+        let won: f64 = result
+            .pots
+            .iter()
+            .filter(|pot| !pot.is_refund)
+            .flat_map(|pot| pot.winners.iter())
+            .filter(|w| w.player_id.inner() == *id)
+            .map(|w| f64::from(w.amount_won.0))
+            .sum();
+        luck.insert(*id, won - expected[i] / boards as f64);
+    }
+    luck
 }
 
 /// Record each human's lines of a settled hand: per street, the human's last
@@ -343,7 +488,8 @@ pub fn observe_hand(
         if risked == 0 {
             continue;
         }
-        let net = h.end as f64 - f64::from(h.start);
+        // Judged on the equity at the all-in, not on how the runout fell.
+        let net = h.end as f64 - f64::from(h.start) - h.luck;
         let took_pot = h.awarded > 0 && dealt.iter().all(|p| *p == h.player || folded.contains(p));
         // An all-in is the human's last action of the hand.
         let last = streets
@@ -470,7 +616,7 @@ fn observe_openings(
         if risked == 0 {
             continue;
         }
-        let net = b.end as f64 - f64::from(b.start);
+        let net = b.end as f64 - f64::from(b.start) - b.luck;
         let took_pot = b.awarded > 0 && dealt.iter().all(|p| *p == b.player || folded.contains(p));
         for (street, facts) in streets {
             let Some(line) = open_line(*street) else {
@@ -505,7 +651,9 @@ fn observe_openings(
                 };
                 // Only a human who won the hand beat the bet: one who folded
                 // later or lost it too (to another seat) did not.
-                if continued && (folded.contains(&h.player) || h.end <= i64::from(h.start)) {
+                if continued
+                    && (folded.contains(&h.player) || h.end as f64 - h.luck <= f64::from(h.start))
+                {
                     continue;
                 }
                 let user = h.user;
@@ -684,12 +832,14 @@ mod tests {
                     start: 300,
                     end: i64::from(350 + call),
                     awarded: 100 + 2 * call,
+                    luck: 0.0,
                 }],
                 [BotResult {
                     player: PlayerId(2),
                     start: 50 + call,
                     end: 0,
                     awarded: 0,
+                    luck: 0.0,
                 }],
             );
         };
