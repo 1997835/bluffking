@@ -4,8 +4,22 @@ use std::collections::HashMap;
 
 /// Deduct cash Hold'em rake from contested pots and reconcile each stack.
 pub fn collect(result: &mut HandResult, bb: u32, button: u8, seats: &HashMap<PlayerId, u8>) -> u32 {
+    collect_charged(result, bb, button, seats).0
+}
+
+/// [`collect`], also returning how much of the rake each winner paid (the
+/// reduction of their award, keyed by player id). A table with bots credits
+/// its host only the share human winners paid: a bot's chips are not backed
+/// by any wallet, so crediting the rake a bot pays would mint beans.
+pub fn collect_charged(
+    result: &mut HandResult,
+    bb: u32,
+    button: u8,
+    seats: &HashMap<PlayerId, u8>,
+) -> (u32, HashMap<u64, u32>) {
+    let mut paid = HashMap::new();
     if result.board.count() < 3 {
-        return 0;
+        return (0, paid);
     }
     let base: u64 = result
         .pots
@@ -15,7 +29,7 @@ pub fn collect(result: &mut HandResult, bb: u32, button: u8, seats: &HashMap<Pla
         .sum();
     let rake = (base / 10).min(u64::from(bb) * 5 / 3);
     if rake == 0 {
-        return 0;
+        return (0, paid);
     }
 
     let position = |pid: PlayerId| (seats[&pid] + 10 - button - 1) % 10;
@@ -59,10 +73,14 @@ pub fn collect(result: &mut HandResult, bb: u32, button: u8, seats: &HashMap<Pla
     }
     for (&player, previous) in &mut result.chips_awarded {
         let now = awarded.get(&player).copied().unwrap_or(0);
-        *result.final_stacks.get_mut(&player).expect("settled stack") -= *previous - now;
+        let charged = *previous - now;
+        *result.final_stacks.get_mut(&player).expect("settled stack") -= charged;
         *previous = now;
+        if charged > 0 {
+            paid.insert(player, charged);
+        }
     }
-    rake as u32
+    (rake as u32, paid)
 }
 
 fn resize_award(pot: &mut PotResult, net: u32, position: &impl Fn(PlayerId) -> u8) {
@@ -153,7 +171,9 @@ mod tests {
             second_pots: vec![pot(0, b, 60, false), pot(1, b, 25, false)],
             second_showdown: Vec::new(),
         });
-        assert_eq!(collect(&mut hand, 10, 4, &seats), 16);
+        let (rake, paid) = collect_charged(&mut hand, 10, 4, &seats);
+        assert_eq!(rake, 16);
+        assert_eq!(paid, HashMap::from([(1, 6), (2, 10)]));
         assert_eq!(
             hand.pots.iter().map(|p| p.amount.0).collect::<Vec<_>>(),
             [110, 45, 30]

@@ -156,7 +156,7 @@ pub struct RevealShowdownResponse {
 }
 
 #[derive(Deserialize, Serialize)]
-struct InsuranceOutsRequest {
+struct InsuranceSeatsRequest {
     seats: [u8; 2],
 }
 
@@ -823,7 +823,7 @@ async fn insurance_outs(
     State(state): State<WorkerState>,
     Path(hand_id): Path<Uuid>,
     headers: HeaderMap,
-    Json(request): Json<InsuranceOutsRequest>,
+    Json(request): Json<InsuranceSeatsRequest>,
 ) -> impl IntoResponse {
     if !internal_authorized(&headers, &state) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -833,6 +833,29 @@ async fn insurance_outs(
         return StatusCode::NOT_FOUND.into_response();
     };
     Json(hand.insurance_outs(request.seats)).into_response()
+}
+
+async fn reveal_insurance_holes(
+    State(state): State<WorkerState>,
+    Path(hand_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(request): Json<InsuranceSeatsRequest>,
+) -> impl IntoResponse {
+    if !internal_authorized(&headers, &state) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let hands = state.hands.read().await;
+    let Some(hand) = hands.get(&hand_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let [a, b] = request.seats;
+    if hand.stage != DealerStage::Turn || a == b {
+        return StatusCode::CONFLICT.into_response();
+    }
+    match (hand.hole_cards(a), hand.hole_cards(b)) {
+        (Some(a), Some(b)) => Json([a, b]).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn reveal_showdown(
@@ -1073,6 +1096,10 @@ fn worker_router(state: WorkerState) -> Router {
         .route(
             "/internal/hands/:hand_id/insurance-outs",
             post(insurance_outs),
+        )
+        .route(
+            "/internal/hands/:hand_id/insurance-reveal",
+            post(reveal_insurance_holes),
         )
         .route(
             "/internal/hands/:hand_id/second-run",
@@ -1554,11 +1581,29 @@ impl ActiveHand {
             self.client.base_url, self.hand_id
         )));
         self.client
-            .send_with_retry(request.json(&InsuranceOutsRequest { seats }))
+            .send_with_retry(request.json(&InsuranceSeatsRequest { seats }))
             .await?
             .json()
             .await
             .map_err(|e| e.to_string())
+    }
+
+    pub async fn reveal_insurance_holes(
+        &self,
+        seats: [u8; 2],
+    ) -> Result<[[engine::Card; 2]; 2], String> {
+        let request = self.client.request(self.client.http.post(format!(
+            "{}/internal/hands/{}/insurance-reveal",
+            self.client.base_url, self.hand_id
+        )));
+        let [a, b]: [[u8; 2]; 2] = self
+            .client
+            .send_with_retry(request.json(&InsuranceSeatsRequest { seats }))
+            .await?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok([decode_hole(a)?.as_array(), decode_hole(b)?.as_array()])
     }
 
     /// Reveal one street; coordinators choose when to publish its snapshot.

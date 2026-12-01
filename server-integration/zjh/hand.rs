@@ -2,7 +2,12 @@
 //!
 //! Betting unit: a blind (闷牌) player pays the current level, a player who
 //! has looked pays the room's look multiplier times the level. Raising lifts the
-//! level in ante increments. Each payment is capped at the room's bet limit.
+//! level in ante increments. Each payment is capped at the room's bet limit,
+//! and the level itself stops at that limit divided by the look multiplier
+//! ([`HandConfig::level_cap`]): with a 50-ante limit and 2× looked price a
+//! blind bet tops out at 25 antes, so the looked call is the full 50. A blind
+//! player's 比牌 payment stops at the same 25 and a looked one's at 50
+//! ([`HandConfig::payment_cap`]), so looking always costs the multiple.
 //! Compare (比牌) is allowed from round 2 and costs
 //! `compare_mult` call units (room setting, default two), and a tie loses for the
 //! initiator. After `max_rounds` full rounds all remaining players are forced to
@@ -21,9 +26,15 @@
 //! limited by the remaining stack; folding stays available. When the remaining
 //! stack cannot cover more than a call, all-in pays what is left and immediately
 //! shows down every remaining hand. Any action exhausting a live player's stack
-//! also ends betting with a showdown. Those showdowns settle contribution
-//! layers separately and return unmatched live bets. Other hands keep the
-//! ordinary ZJH single-pot rules, including unequal blind/seen payments.
+//! also ends betting with a showdown. A full call keeps a seat in whatever each
+//! opponent's own turn cost (blind or looked price, raise or compare), so
+//! everything paid before that seat's turn is one ordinary ZJH pot. Only the
+//! last turn can be short: an all-in below the call price covers each live
+//! opponent's payment since its previous turn up to the level it reached, and
+//! the uncovered rest goes back to its payer or to a side pot among the live
+//! opponents who paid it. A raise that empties the stack has its part above
+//! the call price returned, as nobody could answer it. The all-in seat's own
+//! chips are never returned.
 
 use std::collections::HashSet;
 
@@ -119,6 +130,18 @@ impl HandConfig {
     }
     pub fn max_level(&self) -> u64 {
         self.ante * self.bet_cap_antes
+    }
+    /// Highest blind level (闷牌 bet) a raise may reach: the payment cap
+    /// divided by the look multiplier, floored to whole antes, so a looked
+    /// call at the top level still costs `look_mult` times the blind bet.
+    pub fn level_cap(&self) -> u64 {
+        self.ante * (self.bet_cap_antes / self.look_mult).max(1)
+    }
+    /// Largest single payment (call or 比牌) for a blind or looked player:
+    /// the blind level cap times the player's multiplier, never above the
+    /// room limit, so a looked payment is `look_mult` times a blind one.
+    pub fn payment_cap(&self, looked: bool) -> u64 {
+        (self.level_cap() * self.bet_multiplier(looked)).min(self.max_level())
     }
     pub fn bet_multiplier(&self, looked: bool) -> u64 {
         if looked {
@@ -343,6 +366,17 @@ enum AllInLayer {
     Award { eligible: Vec<usize>, amount: u64 },
 }
 
+/// The turn that spent a live seat's last chip and ended betting. `paid` is
+/// what that turn put in, `required` the seat's call price at the time (a
+/// compare counts as a full call) and `mark` the log length before it.
+#[derive(Debug, Clone, Copy)]
+struct Exhausted {
+    idx: usize,
+    paid: u64,
+    required: u64,
+    mark: usize,
+}
+
 impl Hand {
     /// `seats` = `(seat, stack)` for every dealt-in player, any order.
     /// `deck` must hold at least `cfg.hand_size() * seats.len()` cards.
@@ -454,12 +488,13 @@ impl Hand {
     }
 
     fn unit(&self, idx: usize) -> u64 {
-        let mult = self.cfg.bet_multiplier(self.players[idx].looked);
-        (self.level * mult).min(self.cfg.max_level())
+        let looked = self.players[idx].looked;
+        (self.level * self.cfg.bet_multiplier(looked)).min(self.cfg.payment_cap(looked))
     }
 
     fn compare_price(&self, idx: usize) -> u64 {
-        (self.unit(idx) * self.cfg.compare_mult).min(self.cfg.max_level())
+        let looked = self.players[idx].looked;
+        (self.unit(idx) * self.cfg.compare_mult).min(self.cfg.payment_cap(looked))
     }
 
     fn active_count(&self) -> usize {
@@ -496,7 +531,7 @@ impl Hand {
         legal.call_cost = (unit <= available).then_some(unit);
         legal.all_in_cost = (unit >= available).then_some(available);
         let next = self.level / self.cfg.ante + 1;
-        let max = available.min(self.cfg.max_level()) / mult / self.cfg.ante;
+        let max = (available / mult / self.cfg.ante).min(self.cfg.level_cap() / self.cfg.ante);
         legal.raises = (next..=max)
             .map(|m| m * self.cfg.ante)
             .map(|level| RaiseOption {
@@ -591,6 +626,13 @@ impl Hand {
         if self.players[idx].looked && !self.players[idx].picked() {
             return Err(ActionError::MustPick);
         }
+        let required = self.unit(idx);
+        let mut exhausted = Exhausted {
+            idx,
+            paid: required,
+            required,
+            mark: self.log.len(),
+        };
         match action {
             Action::Call => {
                 let amount = self.unit(idx);
@@ -600,13 +642,14 @@ impl Hand {
             Action::Raise { level } => {
                 let mult = self.cfg.bet_multiplier(self.players[idx].looked);
                 let valid = level > self.level
-                    && level <= self.cfg.max_level() / mult
+                    && level <= self.cfg.level_cap()
                     && level.is_multiple_of(self.cfg.ante);
                 if !valid {
                     return Err(ActionError::InvalidRaise);
                 }
                 let amount = level * mult;
                 self.pay(idx, amount)?;
+                exhausted.paid = amount;
                 self.level = level;
                 self.log.push(LogEntry::Raise {
                     seat,
@@ -640,8 +683,9 @@ impl Hand {
                     return Err(ActionError::AllInNotAllowed);
                 }
                 self.pay(idx, amount)?;
+                exhausted.paid = amount;
                 self.log.push(LogEntry::AllInShowdown { seat, amount });
-                self.finish_showdown();
+                self.finish_showdown(Some(exhausted));
                 return Ok(());
             }
             Action::Look | Action::Pick { .. } | Action::Fold => unreachable!(),
@@ -652,7 +696,7 @@ impl Hand {
         } else if self.players[idx].active()
             && self.players[idx].contributed == self.players[idx].stack_start
         {
-            self.finish_showdown();
+            self.finish_showdown(Some(exhausted));
         } else {
             self.advance();
         }
@@ -723,7 +767,7 @@ impl Hand {
             self.round += 1;
             if self.round > self.cfg.max_rounds {
                 self.round = self.cfg.max_rounds;
-                self.finish_showdown();
+                self.finish_showdown(None);
                 return;
             }
         }
@@ -738,10 +782,10 @@ impl Hand {
             .iter()
             .position(|p| p.active())
             .expect("one active player");
-        self.settle(vec![winner], false);
+        self.settle(vec![winner], false, None);
     }
 
-    fn finish_showdown(&mut self) {
+    fn finish_showdown(&mut self, exhausted: Option<Exhausted>) {
         self.fix_live_picks();
         let active: Vec<usize> = (0..self.players.len())
             .filter(|&i| self.players[i].active())
@@ -755,12 +799,12 @@ impl Hand {
         self.log.push(LogEntry::Showdown {
             seats: self.showdown_seats.clone(),
         });
-        self.settle(winners, true);
+        self.settle(winners, true, exhausted);
     }
 
     /// `winners` = participant indices. Odd chips go to the first winner
     /// clockwise from the dealer.
-    fn settle(&mut self, mut winners: Vec<usize>, showdown: bool) {
+    fn settle(&mut self, mut winners: Vec<usize>, showdown: bool, exhausted: Option<Exhausted>) {
         let n = self.players.len();
         let dealer_idx = self
             .players
@@ -768,13 +812,8 @@ impl Hand {
             .position(|p| p.seat == self.dealer_seat)
             .unwrap_or(0);
         winners.sort_by_key(|&i| (i + n - dealer_idx - 1) % n);
-        let layered = showdown
-            && self
-                .players
-                .iter()
-                .any(|p| p.active() && p.contributed == p.stack_start);
-        let (awards, pot_winners, returned) = if layered {
-            self.all_in_awards(dealer_idx)
+        let (awards, pot_winners, returned) = if let Some(exhausted) = exhausted {
+            self.all_in_awards(dealer_idx, exhausted)
         } else {
             let mut awards = vec![0; n];
             self.split_award(self.pot, &winners, &mut awards);
@@ -868,7 +907,15 @@ impl Hand {
         equity_against: impl Fn(usize) -> f64,
     ) -> f64 {
         let idx = self.idx(seat).expect("acting seat");
-        self.all_in_layers(Some(idx))
+        let p = &self.players[idx];
+        let left = p.stack_start - p.contributed;
+        let exhausted = Exhausted {
+            idx,
+            paid: left,
+            required: self.unit(idx),
+            mark: self.log.len(),
+        };
+        self.all_in_layers(exhausted, self.pot + left)
             .into_iter()
             .map(|layer| match layer {
                 AllInLayer::Return { idx: owner, amount } if owner == idx => amount as f64,
@@ -885,69 +932,116 @@ impl Hand {
             .sum()
     }
 
-    fn all_in_layers(&self, all_in_seat: Option<usize>) -> Vec<AllInLayer> {
-        let contributions: Vec<u64> = self
-            .players
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                if all_in_seat == Some(i) {
-                    p.stack_start
-                } else {
-                    p.contributed
+    /// Splits `pot` (which already holds the exhausting payment) after
+    /// `ex` ended betting: see the module notes. Levels are compared as
+    /// fractions of the current level, scaled by `ex.required`, so blind,
+    /// looked and capped prices line up.
+    fn all_in_layers(&self, ex: Exhausted, pot: u64) -> Vec<AllInLayer> {
+        let live = |i: usize| self.players[i].active();
+        let cover = ex.paid.min(ex.required);
+        // Each live opponent's payments since `ex.idx`'s previous turn, as
+        // (payer, chips, scaled level that payment reached).
+        let mut level = self.cfg.ante;
+        let mut since: Vec<(usize, u64, u128)> = Vec::new();
+        for entry in &self.log[..ex.mark] {
+            let (seat, amount) = match *entry {
+                LogEntry::Call { seat, amount } | LogEntry::Compare { seat, amount, .. } => {
+                    (seat, amount)
                 }
-            })
+                LogEntry::Raise {
+                    seat,
+                    level: raised,
+                    amount,
+                } => {
+                    level = raised;
+                    (seat, amount)
+                }
+                LogEntry::AllInShowdown { seat, amount } => (seat, amount),
+                _ => continue,
+            };
+            let Ok(payer) = self.idx(seat) else { continue };
+            if payer == ex.idx {
+                since.clear();
+            } else if live(payer) {
+                since.push((payer, amount, u128::from(level) * u128::from(ex.required)));
+            }
+        }
+        let covered = u128::from(cover) * u128::from(level);
+        // Chips of one payment below scaled level `x`.
+        let below = |amount: u64, reached: u128, x: u128| -> u64 {
+            if reached == 0 || x >= reached {
+                amount
+            } else {
+                (u128::from(amount) * x / reached) as u64
+            }
+        };
+        let mut layers = Vec::new();
+        let mut side_total = 0;
+        let mut thresholds: Vec<u128> = since
+            .iter()
+            .map(|&(_, _, reached)| reached)
+            .filter(|&reached| reached > covered)
             .collect();
-        let mut levels = contributions.clone();
-        levels.sort_unstable();
-        levels.dedup();
-        let mut layers = Vec::with_capacity(levels.len());
-        let mut previous = 0;
-        for level in levels {
-            let contributors: Vec<usize> = contributions
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &contributed)| (contributed >= level).then_some(i))
-                .collect();
-            let amount = (level - previous) * contributors.len() as u64;
-            previous = level;
+        thresholds.sort_unstable();
+        thresholds.dedup();
+        let mut previous = covered;
+        for threshold in thresholds {
+            let mut amount = 0;
+            let mut payers: Vec<usize> = Vec::new();
+            for &(payer, chips, reached) in &since {
+                if reached < threshold {
+                    continue;
+                }
+                amount += below(chips, reached, threshold) - below(chips, reached, previous);
+                if !payers.contains(&payer) {
+                    payers.push(payer);
+                }
+            }
+            previous = threshold;
             if amount == 0 {
                 continue;
             }
-            if let [i] = contributors.as_slice() {
-                if self.players[*i].active() {
-                    layers.push(AllInLayer::Return { idx: *i, amount });
-                    continue;
-                }
-            }
-            let mut eligible: Vec<usize> = contributors
-                .into_iter()
-                .filter(|&i| self.players[i].active())
-                .collect();
-            if eligible.is_empty() {
-                // ZJH permits an off-turn fold after unequal payments. Dead
-                // money with no eligible contributor stays with the best live
-                // hand; folding never earns an uncalled-bet refund.
-                eligible.extend(
-                    self.players
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, p)| p.active().then_some(i)),
-                );
-            }
-            layers.push(AllInLayer::Award { eligible, amount });
+            side_total += amount;
+            layers.push(match payers.as_slice() {
+                [only] => AllInLayer::Return { idx: *only, amount },
+                _ => AllInLayer::Award {
+                    eligible: payers,
+                    amount,
+                },
+            });
         }
+        // A raise that empties the stack outran every opponent's answer.
+        let unanswered = ex.paid - cover;
+        if unanswered > 0 {
+            layers.push(AllInLayer::Return {
+                idx: ex.idx,
+                amount: unanswered,
+            });
+        }
+        // Folded seats' chips are dead money for the best live hand.
+        let eligible: Vec<usize> = (0..self.players.len()).filter(|&i| live(i)).collect();
+        layers.insert(
+            0,
+            AllInLayer::Award {
+                eligible,
+                amount: pot - side_total - unanswered,
+            },
+        );
         layers
     }
 
     /// Keep original contributions and the gross pot for history and bonus
     /// exposure. Returns are payouts, not winnings or fresh bonus funds.
-    fn all_in_awards(&mut self, dealer_idx: usize) -> (Vec<u64>, Vec<usize>, u64) {
+    fn all_in_awards(
+        &mut self,
+        dealer_idx: usize,
+        exhausted: Exhausted,
+    ) -> (Vec<u64>, Vec<usize>, u64) {
         let n = self.players.len();
         let mut awards = vec![0; n];
         let mut pot_winners = Vec::new();
         let mut returned = 0;
-        for layer in self.all_in_layers(None) {
+        for layer in self.all_in_layers(exhausted, self.pot) {
             let (eligible, amount) = match layer {
                 AllInLayer::Return { idx, amount } => {
                     awards[idx] += amount;

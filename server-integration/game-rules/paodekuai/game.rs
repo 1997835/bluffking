@@ -12,6 +12,9 @@ const HAND_SIZE: usize = 16;
 pub enum Action {
     Play { cards: Vec<Card> },
     Pass,
+    /// Turn auto-play (托管) on. Any seat may toggle it at any time.
+    Auto,
+    /// Turn auto-play off.
     Resume,
 }
 
@@ -180,15 +183,26 @@ impl Match {
         if self.finished() {
             return Err("match_over");
         }
-        if matches!(action, Action::Resume)
-            && self.auto[seat]
-            && (self.between_rounds || self.turn == seat)
-        {
-            self.auto[seat] = false;
-            self.changed_hand = None;
-            self.previous_turn = None;
-            self.revision += 1;
-            return Ok(());
+        match action {
+            Action::Auto | Action::Resume => {
+                let on = matches!(action, Action::Auto);
+                if self.auto[seat] == on {
+                    return Err(if on { "auto_play" } else { "not_available" });
+                }
+                self.auto[seat] = on;
+                if on && !self.between_rounds && self.turn == seat {
+                    // Taking auto-play on your own turn plays at once, so
+                    // toggling cannot hold the turn clock.
+                    if self.play_for_turn().is_ok() {
+                        return Ok(());
+                    }
+                }
+                self.changed_hand = None;
+                self.previous_turn = None;
+                self.revision += 1;
+                return Ok(());
+            }
+            Action::Play { .. } | Action::Pass => {}
         }
         if self.between_rounds {
             return Err("round_over");
@@ -202,6 +216,13 @@ impl Match {
         self.act(action)
     }
 
+    /// Whether `action` by `seat` leaves the running turn clock untouched:
+    /// toggling auto-play outside your own live turn.
+    pub fn keeps_clock(&self, seat: usize, action: &Action) -> bool {
+        matches!(action, Action::Auto | Action::Resume)
+            && (self.between_rounds || self.turn != seat)
+    }
+
     pub fn automatic(&mut self, timed_out: bool) {
         if self.finished() {
             return;
@@ -211,13 +232,17 @@ impl Match {
             return;
         }
         let seat = self.turn;
+        if self.play_for_turn().is_ok() && timed_out {
+            self.auto[seat] = true;
+        }
+    }
+
+    fn play_for_turn(&mut self) -> Result<(), &'static str> {
         let action = self
             .decision()
             .suggestion()
             .map_or(Action::Pass, |cards| Action::Play { cards });
-        if self.act(action).is_ok() && timed_out {
-            self.auto[seat] = true;
-        }
+        self.act(action)
     }
 
     fn act(&mut self, action: Action) -> Result<(), &'static str> {
@@ -260,7 +285,7 @@ impl Match {
                 self.passed = Some(seat);
                 None
             }
-            Action::Resume => return Err("not_available"),
+            Action::Auto | Action::Resume => return Err("not_available"),
         };
         self.changed_hand = changed_hand;
         self.previous_turn = Some(seat);
@@ -337,8 +362,9 @@ impl Match {
     }
 }
 
+/// Play runs counter-clockwise: seat `n` passes the turn to seat `n - 1`.
 fn next(seat: usize) -> usize {
-    (seat + 1) % SEATS
+    (seat + SEATS - 1) % SEATS
 }
 
 #[cfg(test)]
