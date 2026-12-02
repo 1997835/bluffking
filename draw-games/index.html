@@ -37,7 +37,7 @@
         <table>
           <thead><tr><th>游戏</th><th>开奖前</th><th>开奖后及边界</th></tr></thead>
           <tbody>
-            <tr><td>骰宝房间</td><td>每轮先承诺服务器种子。下注在内存受理后确认，签名接单凭证持久化后推送给玩家。封盘时保存签名名单并选定其后固定的 drand Quicknet 轮次。</td><td>用承诺种子、签名名单和经验证的信标复算骰点。本人可核对接单凭证与名单中的哈希，也可查询签名作废证明。运营方签名记录了接单和锁定时间，其他种子是否来自真人需额外证据。</td></tr>
+            <tr><td>骰宝房间</td><td>每轮先承诺服务器种子。下注在内存受理后确认，签名接单凭证持久化后推送给玩家。封盘时签名并保存有效投注名单（接单凭证的加盐哈希及全部下注者的种子，排序），随即开骰。</td><td>用承诺种子和名单中全部下注者的种子复算骰点（锁定时间、凭证盐值不参与开骰），不使用 drand。本人可核对接单凭证与名单中的哈希，也可查询签名作废证明。运营方签名记录了接单和锁定时间。验证器无法区分运营方追加的种子与真人种子，请核对种子数与真人下注人数一致。</td></tr>
             <tr><td>鱼虾蟹房间</td><td>轮次开始时公布下注截止时间与预先选定的未来 drand 轮次，下注请求绑定这份计划。</td><td>封盘后等待原定轮次，验证签名并复算骰点与派彩。</td></tr>
             <tr><td>百家乐</td><td>下注前公布牌靴的 Merkle 根和本轮起始位置。</td><td>用局后提供的已发牌索引、盐值和 Merkle 路径核对牌面，复算补牌和胜负。服务器持有整靴。</td></tr>
             <tr><td>标准炸金花</td><td>先锁定加密牌组和发牌座位，再由玩家随机数共同决定牌序。</td><td>局后用 <code>pf_verify</code> 核对 <code>zjh-pf-shuffle-v2</code> 证明。证明只打开请求者获准看到的牌，服务器在牌局中仍知道牌面。大小王和五选三使用桌内「发牌验证」。</td></tr>
@@ -86,11 +86,11 @@
         <pre><code>./draw-games/verifier/target/debug/draw-verify --derive-lottery GAME PERIOD beacon.json &gt; proof.json
 ./draw-games/verifier/target/debug/draw-verify proof.json --receipt pre-draw-receipt.json</code></pre>
 
-        <p>核对骰宝签名时，在开奖号码出现前保存名单及运营方 Ed25519 公钥（<code>GET /api/history/draw-evidence-key</code>），然后添加参数 <code>--evidence-key TRUSTED_KEY_HEX</code>。登录的下注人可凭轮次编号通过 <code>GET /api/history/sicbo-round-proof?round_id=UUID</code> 查询本人接单凭证及结算或作废证明。</p>
+        <p>核对骰宝签名时，预先保存运营方 Ed25519 公钥（<code>GET /api/history/draw-evidence-key</code>），然后添加参数 <code>--evidence-key TRUSTED_KEY_HEX</code>。登录的下注人可凭轮次编号通过 <code>GET /api/history/sicbo-round-proof?round_id=UUID</code> 查询本人接单凭证、签名名单及结算或作废证明。2026-11-28 起按 drand Quicknet 信标结算的旧轮次仍可验证。</p>
 
         <h2>证据保存与保证范围</h2>
         <p>浏览器回执只存于当前用户、当前浏览器，最多保留 256 条、30 天；清理浏览器数据或更换设备会影响可用性，需要长期保留时请下载文件。后台彩票票据与开奖证明按现有 30 天策略清理；骰宝房间内历史最多 60 轮，账本沿用服务原有保留策略。这里没有永久保存承诺，也没有全局只追加的公开证明日志。</p>
-        <p>本地回执不是签名时间戳。验证器能检查提供的文件是否符合算法及已保存输入，不能单独证明回执何时出现、谁拥有账号、钱是否实际记入钱包、服务一定完成开奖，或线上运行了哪一个二进制。缺少开奖前回执时，只能复核文件内部的一致性；定期开奖仍可检查固定轮次签名并独立推导结果。骰宝房间在封盘后等候锁定的 drand 信标。服务器能拒收请求或中止一轮，已受理的作废轮次有签名记录。鱼虾蟹等待原定信标轮次。百家乐证明只打开已发牌，服务器持有整靴。本人可从投注历史下载包含已结算投注的证明。</p>
+        <p>本地回执不是签名时间戳。验证器能检查提供的文件是否符合算法及已保存输入，不能单独证明回执何时出现、谁拥有账号、钱是否实际记入钱包、服务一定完成开奖，或线上运行了哪一个二进制。缺少开奖前回执时，只能复核文件内部的一致性；定期开奖仍可检查固定轮次签名并独立推导结果。骰宝房间封盘后立即开骰；最后一颗种子到达后服务器即知结果，能拒收请求或作废一轮，已受理的作废轮次有签名记录。鱼虾蟹等待原定信标轮次。百家乐证明只打开已发牌，服务器持有整靴。本人可从投注历史下载包含已结算投注的证明。</p>
         <p>老虎机判奖和娃娃机抓取资格、结果及派彩在公开规则库中计算。娃娃机浏览器物理动画用于展示开奖结果。名单抽奖在浏览器运行。</p>
 
         <h2>源码导航与构建范围</h2>
@@ -109,7 +109,7 @@
         <table>
           <thead><tr><th>Game</th><th>Before the draw</th><th>Afterwards and limitations</th></tr></thead>
           <tbody>
-            <tr><td>Sicbo rooms</td><td>Each round commits to the server seed. The table acknowledges a wager after accepting it in memory, then sends the signed receipt once it is durable. Closing betting saves the signed roster and fixes a later drand Quicknet round.</td><td>Replay the dice using the committed seed, signed roster and verified beacon. Compare your receipt with its roster hash, or recover a signed void by round ID. The operator signs the acceptance and lock times from its own clock. Other seeds still need separate evidence of their origin.</td></tr>
+            <tr><td>Sicbo rooms</td><td>Each round commits to the server seed. The table acknowledges a wager after accepting it in memory, then sends the signed receipt once it is durable. Closing betting signs and saves the active wager roster (salted receipt hashes plus every bettor's seed, sorted), then rolls at once.</td><td>Replay the dice from the committed seed and every bettor's seed in the roster (the lock time and receipt salts do not feed the dice); no drand pulse is used. Compare your receipt with its roster hash, or recover a signed void by round ID. The operator signs the acceptance and lock times from its own clock. The verifier cannot tell an operator-added seed from a human one, so check that the seed count matches the human bettors.</td></tr>
             <tr><td>Fish Prawn Crab rooms</td><td>The table publishes the betting cutoff and fixed future drand round before the first wager, and each wager names that plan.</td><td>After betting closes the table waits for the scheduled pulse, verifies its signature and derives the dice and payouts.</td></tr>
             <tr><td>Baccarat</td><td>The table publishes the shoe Merkle root and round start position before betting.</td><td>Use the indexes, salts and Merkle paths for dealt cards to replay the deal and verify the winner. The server holds the shoe.</td></tr>
             <tr><td>Standard Zha Jin Hua</td><td>The dealer locks the encrypted deck and seat roster before player randomness sets the deal order.</td><td>After play, <code>pf_verify</code> checks the <code>zjh-pf-shuffle-v2</code> proof for cards the requester may see. The server still knows the cards. For Joker and Five Pick Three modes, use Verify dealing in the table menu.</td></tr>
@@ -158,11 +158,11 @@
         <pre><code>./draw-games/verifier/target/debug/draw-verify --derive-lottery GAME PERIOD beacon.json &gt; proof.json
 ./draw-games/verifier/target/debug/draw-verify proof.json --receipt pre-draw-receipt.json</code></pre>
 
-        <p>Pin the published Sicbo Ed25519 public key (<code>GET /api/history/draw-evidence-key</code>) before the dice are known and verify with <code>--evidence-key TRUSTED_KEY_HEX</code>. Participants can fetch their own signed acceptance and the settled or voided round evidence from <code>GET /api/history/sicbo-round-proof?round_id=UUID</code>.</p>
+        <p>Pin the published Sicbo Ed25519 public key (<code>GET /api/history/draw-evidence-key</code>) in advance and verify with <code>--evidence-key TRUSTED_KEY_HEX</code>. Participants can fetch their own signed acceptance, the signed roster and the settled or voided round evidence from <code>GET /api/history/sicbo-round-proof?round_id=UUID</code>. Rounds settled with a drand Quicknet pulse since 2026-11-28 remain verifiable.</p>
 
         <h2>Evidence retention and guarantees</h2>
         <p>Browser receipts belong to the current user in that browser, with limits of 256 entries and 30 days. Clearing browser storage or changing devices affects availability; download files for longer retention. Server lottery tickets and draw proofs follow the existing 30-day cleanup policy. Sicbo room history retains up to 60 rounds; ledger records follow the service's existing retention policy. This is neither permanent evidence storage nor a global append-only public proof log.</p>
-        <p>Verification checks the supplied data against the algorithm and saved inputs. A signed Sicbo receipt attests to the operator's own acceptance time, and a separately saved pre-pulse roster supplies evidence of when you received it. The verifier checks a fixed post-lock Quicknet pulse. The operator may still refuse wagers or abort service. Accepted voided rounds have signed records. A replay alone cannot prove account ownership, wallet credit or the deployed binary. Fish Prawn Crab waits for its fixed beacon round. Baccarat proofs open only dealt cards while the server holds the shoe. Personal betting-history proofs also include the settled wager.</p>
+        <p>Verification checks the supplied data against the algorithm and saved inputs. A signed Sicbo receipt attests to the operator's own acceptance time. Sicbo rooms roll as soon as betting closes; once the last seed arrives the server knows the result and may still refuse wagers or void the round. Accepted voided rounds have signed records. A replay alone cannot prove account ownership, wallet credit or the deployed binary. Fish Prawn Crab waits for its fixed beacon round. Baccarat proofs open only dealt cards while the server holds the shoe. Personal betting-history proofs also include the settled wager.</p>
         <p>The public library calculates slot prizes and claw eligibility, catches and payouts. The browser animates the claw result. The separate name picker runs in the browser.</p>
 
         <h2>Source navigation and build scope</h2>

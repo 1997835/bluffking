@@ -2,8 +2,10 @@
 //!
 //! A `sicbo` draw mixes the committed server seed with the bettor's client
 //! seed. A `sicbo-room` draw commits the server seed before betting opens, then
-//! folds in browser seeds. Current room draws also bind a signed wager roster
-//! to a fixed drand pulse scheduled after the roster locks. Each player can
+//! folds in browser seeds. Room draws bind a signed wager roster, which lists
+//! every bettor's seed, and roll as soon as it locks. Rounds settled between
+//! 2026-11-28 and 2026-12-02 instead waited for a drand pulse scheduled after
+//! the lock; their rosters name that pulse and still verify. Each player can
 //! check their own signed acceptance against the roster without publishing
 //! their stake or account in the shared proof.
 use crate::beacon::{self, Beacon};
@@ -89,7 +91,9 @@ pub struct Roster {
     pub round_id: String,
     pub commitment: String,
     pub locked_at_ms: i64,
-    pub beacon_round: u64,
+    /// Only rosters of the pulse-scheduled rounds (2026-11-28 to 12-02).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beacon_round: Option<u64>,
     pub active_receipts: Vec<String>,
     pub player_seeds: Vec<String>,
 }
@@ -110,13 +114,15 @@ pub struct Terminal {
 #[serde(deny_unknown_fields)]
 pub struct Audit {
     pub roster: SignedEvidence,
-    pub beacon: Beacon,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beacon: Option<Beacon>,
     pub terminal: SignedEvidence,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<SignedEvidence>,
 }
 
-/// The first pulse at least one full Quicknet period after the roster locks.
+/// The pulse a pulse-scheduled roster had to wait for: the first at least
+/// one full Quicknet period after it locked.
 pub fn roster_round(locked_at_ms: i64) -> Result<u64, String> {
     let draw_ms = locked_at_ms
         .checked_add(beacon::PERIOD_MS)
@@ -133,6 +139,14 @@ pub fn evidence_hash(evidence: &SignedEvidence) -> String {
     ]))
 }
 
+/// The client seed of a roster that rolls as soon as it locks: only the
+/// bettors' seeds, sorted and distinct. Nothing the operator signs into the
+/// roster (lock time, receipt salts) feeds the dice, so it cannot re-sign
+/// variants to search for an outcome under its known server seed.
+pub fn roster_client_seed(player_seeds: &[String]) -> Result<String, String> {
+    proof::dealer_client_seed("sicbo-room", player_seeds)
+}
+
 pub fn beacon_client_seed(roster: &SignedEvidence, beacon: &Beacon) -> Result<String, String> {
     let randomness = beacon::verify(beacon)?;
     Ok(hex::encode(sha256_fields(&[
@@ -146,8 +160,12 @@ pub fn beacon_client_seed(roster: &SignedEvidence, beacon: &Beacon) -> Result<St
 pub fn verify_roster(evidence: &SignedEvidence, key: &str) -> Result<Roster, String> {
     let claim: Roster = evidence.verify(key)?;
     let _ = proof::dealer_client_seed("sicbo-room", &claim.player_seeds)?;
+    let scheduled = match claim.beacon_round {
+        Some(round) => round == roster_round(claim.locked_at_ms)?,
+        None => true,
+    };
     if claim.kind != ROSTER_KIND
-        || claim.beacon_round != roster_round(claim.locked_at_ms)?
+        || !scheduled
         || claim.active_receipts.len() > MAX_ROOM_SEEDS
         || claim.active_receipts.len() < claim.player_seeds.len()
         || !claim
@@ -167,17 +185,23 @@ pub fn verify_roster(evidence: &SignedEvidence, key: &str) -> Result<Roster, Str
 pub fn draw_audited(
     reveal: &Reveal,
     roster: &SignedEvidence,
-    beacon: &Beacon,
+    beacon: Option<&Beacon>,
     expected_public_key: &str,
     player_seeds: &[String],
 ) -> Result<[u8; 3], String> {
     let claim = verify_roster(roster, expected_public_key)?;
+    let client_seed = match (claim.beacon_round, beacon) {
+        (None, None) => roster_client_seed(&claim.player_seeds)?,
+        (Some(round), Some(beacon)) if round == beacon.round => {
+            beacon_client_seed(roster, beacon)?
+        }
+        _ => return Err("Sic Bo roster and beacon differ".into()),
+    };
     if reveal.commitment.game != "sicbo-room"
         || claim.round_id != reveal.commitment.draw_id
         || claim.commitment != reveal.commitment.commitment
-        || claim.beacon_round != beacon.round
         || claim.player_seeds != player_seeds
-        || reveal.client_seed != beacon_client_seed(roster, beacon)?
+        || reveal.client_seed != client_seed
     {
         return Err("Sic Bo reveal does not match its signed roster and beacon".into());
     }
@@ -385,12 +409,16 @@ pub fn verify_with_key(value: &Value, pinned_key: Option<&str>) -> Result<Value,
     let mut verified_bettor = None;
     let dice = if let Some(audit) = &proof.audit {
         let key = pinned_key.unwrap_or(&audit.roster.public_key);
-        let dice = draw_audited(&proof.reveal, &audit.roster, &audit.beacon, key, seeds)?;
+        let dice = draw_audited(&proof.reveal, &audit.roster, audit.beacon.as_ref(), key, seeds)?;
         let terminal: Terminal = audit.terminal.verify(key)?;
+        let drawn_at_ms = match &audit.beacon {
+            Some(pulse) => beacon::round_time_ms(pulse.round),
+            None => audit.roster.verify::<Roster>(key)?.locked_at_ms,
+        };
         if terminal.kind != SETTLEMENT_KIND
             || terminal.round_id != proof.reveal.commitment.draw_id
             || terminal.commitment != proof.reveal.commitment.commitment
-            || terminal.recorded_at_ms < beacon::round_time_ms(audit.beacon.round)
+            || terminal.recorded_at_ms < drawn_at_ms
             || terminal.reason.is_some()
             || terminal.roster_hash.as_deref() != Some(&evidence_hash(&audit.roster))
             || terminal.dice != Some(dice)
@@ -546,7 +574,7 @@ mod signed_tests {
                 round_id: round_id.clone(),
                 commitment: commitment.commitment.clone(),
                 locked_at_ms: lock,
-                beacon_round: roster_round(lock).unwrap(),
+                beacon_round: Some(roster_round(lock).unwrap()),
                 active_receipts: vec![evidence_hash(&acceptance)],
                 player_seeds: seeds.clone(),
             })
@@ -561,7 +589,7 @@ mod signed_tests {
             server_seed,
             client_seed: beacon_client_seed(&roster, &pulse).unwrap(),
         };
-        let dice = draw_audited(&reveal, &roster, &pulse, &key, &seeds).unwrap();
+        let dice = draw_audited(&reveal, &roster, Some(&pulse), &key, &seeds).unwrap();
         let settled = Terminal {
             kind: SETTLEMENT_KIND.into(),
             round_id: round_id.clone(),
@@ -579,7 +607,7 @@ mod signed_tests {
         );
         proof["audit"] = json!(Audit {
             roster: roster.clone(),
-            beacon: pulse,
+            beacon: Some(pulse),
             terminal: signer.sign(&settled).unwrap(),
             acceptance: Some(acceptance.clone()),
         });

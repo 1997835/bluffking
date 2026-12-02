@@ -8,7 +8,7 @@
 
 刮刮乐、单人骰宝和骰宝房间的承诺与证明实现已包含在上述生产版本源码中；本次仅对定期开奖进行了公开接口取证，没有新购刮刮乐或下注骰宝。发布源码或标签本身仍不能证明线上运行的二进制。定期开奖只处理预先公开证明计划的期次；缺失证明时不补造承诺。刮刮乐只支持当前每张 1 金豆的福利卡和对应奖励证明。
 
-定期开奖在购买前固定未来 drand 轮次，验证签名后按公开规则生成号码。刮刮乐与单人骰宝使用预先承诺的服务器种子和浏览器玩家种子。骰宝房间持久化签名接单凭证，锁定有效投注的签名名单，再等候未来的固定 drand Quicknet 轮次。骰点取决于已承诺的服务端种子、签名名单与经验证的信标。本人签名接单凭证可与名单中的哈希核对，名单不披露姓名或投注金额。其他种子是否来自真人仍需额外证据。骰宝金豆大奖可用投注种子和专属证明复算。
+定期开奖在购买前固定未来 drand 轮次，验证签名后按公开规则生成号码。刮刮乐与单人骰宝使用预先承诺的服务器种子和浏览器玩家种子。骰宝房间持久化签名接单凭证；封盘时签名有效投注名单（接单凭证的加盐哈希及全部下注者的种子，排序），随即开骰。骰点只取决于已承诺的服务端种子和名单中全部下注者的种子（锁定时间、凭证盐值等运营方签入的字段不参与开骰），不使用 drand。本人签名接单凭证可与名单中的哈希核对，名单不披露姓名或投注金额。最后一颗种子到达后服务器即知结果，仍可拒收下注或作废本轮；验证器无法区分运营方追加的种子与真人种子，需核对种子数与真人下注人数一致。骰宝金豆大奖可用投注种子和专属证明复算。
 
 鱼虾蟹房间在下注前固定截止时间及未来 drand 轮次。封盘后等待并验证原定签名，再计算骰点。
 
@@ -25,7 +25,7 @@ cargo build --locked --manifest-path draw-games/verifier/Cargo.toml
 ./draw-games/verifier/target/debug/draw-verify proof.json --receipt pre-draw-receipt.json
 ```
 
-骰宝签名文件可用 `draw-verify proof.json --evidence-key TRUSTED_KEY_HEX` 核对。请先从 `GET /api/history/draw-evidence-key` 取得并保存运营方 Ed25519 公钥。下注人登录后可用 `GET /api/history/sicbo-round-proof?round_id=UUID` 找回本人最新的 `acceptance`、签名名单及结算或作废的 `proof`，也可加 `revision=N` 取指定的历史修订。接单和名单分别封装为 `{"kind":"sicbo-wager-v1","acceptance":…}` 或 `{"kind":"sicbo-roster-v1","roster":…}` 交给命令行。可用 `--receipt sicbo-wager-acceptance.json` 将本人签名凭证与名单或结算证明核对。签名中的接单和锁定时间由运营方记录，没有外部时间戳。下注人可在信标出现前保存签名名单，事后核对是否使用该名单。
+骰宝签名文件可用 `draw-verify proof.json --evidence-key TRUSTED_KEY_HEX` 核对。请先从 `GET /api/history/draw-evidence-key` 取得并保存运营方 Ed25519 公钥。下注人登录后可用 `GET /api/history/sicbo-round-proof?round_id=UUID` 找回本人最新的 `acceptance`、签名名单及结算或作废的 `proof`，也可加 `revision=N` 取指定的历史修订。接单和名单分别封装为 `{"kind":"sicbo-wager-v1","acceptance":…}` 或 `{"kind":"sicbo-roster-v1","roster":…}` 交给命令行。可用 `--receipt sicbo-wager-acceptance.json` 将本人签名凭证与名单或结算证明核对。签名中的接单和锁定时间由运营方记录，没有外部时间戳。2026-11-28 起按 drand Quicknet 信标结算的旧轮次仍可验证。
 
 浏览器导出的 `{proof, receipt}` 文件可直接作为唯一参数。没有开奖前回执时仍能重算，但不能声称已与先前看到的承诺核对。验证器不联网，也不证明实际钱包入账、发布时间或部署身份。
 
