@@ -1,5 +1,7 @@
-//! A three-handed river subgame after two checks to the button. All three
-//! live players were dealt in and can cover the half-pot opening wager.
+//! Three-handed river subgames. After two checks the button may open half
+//! pot. After any other observed opening wager, model the opener's range at
+//! the real price and solve the two responders' fold/call game. All three
+//! players were dealt in, reached the river and can cover the wager.
 //! Candidate strategies use twenty public-range-weighted strength buckets.
 //! The independent audit integrates every legal holding, card removal, ties
 //! and odd chips. It admits a candidate only when each seat gains at most
@@ -22,11 +24,10 @@ pub(crate) use exploit::overfolds;
 #[derive(PartialEq, Eq)]
 struct Root {
     board: BoardCards,
-    seats: [u8; 3], // clockwise starting immediately left of button
+    seats: [u8; 3], // first responder, second responder, opener
     stacks: [u32; 3],
     history: Vec<PublicAction>,
-    pot: u32,
-    bet: u32,
+    game: game::Tree,
     big_blind: u32,
 }
 #[derive(Clone)]
@@ -66,40 +67,59 @@ impl Request {
             .iter()
             .position(|s| s.seat == ctx.table.dealer_seat)?;
         let ordered = [&players[(d + 1) % 3], &players[(d + 2) % 3], &players[d]];
-        let seats = ordered.map(|s| s.seat);
-        let stacks = ordered.map(|s| s.stack.checked_add(s.committed_this_street));
-        let stacks = [stacks[0]?, stacks[1]?, stacks[2]?];
         let pot = ordered
             .iter()
             .try_fold(ctx.pot.0, |p, s| p.checked_sub(s.committed_this_street))?;
-        let bet = pot.div_ceil(2);
-        if bet < ctx.big_blind || stacks.iter().any(|&s| s <= bet) {
-            return None;
-        }
         let history = ctx.public_history?;
         let (before, river) =
             history.split_at(history.partition_point(|a| a.street != Street::River));
         if before.iter().any(|a| a.action == PlayerAction::Fold) {
             return None;
         }
-        let [c0, c1, rest @ ..] = river else {
-            return None;
-        };
-        if c0.seat != seats[0]
-            || c1.seat != seats[1]
-            || c0.action != PlayerAction::Check
-            || c1.action != PlayerAction::Check
+        let checks = river
+            .iter()
+            .take_while(|a| a.action == PlayerAction::Check)
+            .count();
+        if checks > 2
+            || river[..checks]
+                .iter()
+                .zip(ordered)
+                .any(|(a, s)| a.seat != s.seat)
         {
             return None;
         }
-        let opening = |a: &PublicAction| {
-            a.seat == seats[2] && a.increased_bet && a.amount == bet && a.to_call_before == 0
-        };
-        let node = match rest {
-            [] => 0,
-            [b] if opening(b) => 1,
-            [b, r] if opening(b) && r.seat == seats[0] && r.action == PlayerAction::Fold => 2,
-            [b, r] if opening(b) && r.seat == seats[0] && r.is_call_like() && r.amount == bet => 3,
+        let opener = checks;
+        let order = [(opener + 1) % 3, (opener + 2) % 3, opener];
+        let seats = order.map(|i| ordered[i].seat);
+        let stacks = order.map(|i| {
+            ordered[i]
+                .stack
+                .checked_add(ordered[i].committed_this_street)
+        });
+        let stacks = [stacks[0]?, stacks[1]?, stacks[2]?];
+        let default_bet = pot.div_ceil(2);
+        let (bet, node) = match &river[checks..] {
+            [] if checks == 2
+                && default_bet >= ctx.big_blind
+                && stacks.iter().all(|s| *s > default_bet) =>
+            {
+                (default_bet, 0)
+            }
+            [open, responses @ ..]
+                if open.seat == seats[2] && open.increased_bet && open.to_call_before == 0 =>
+            {
+                let bet = open.amount;
+                if bet == 0 || stacks.iter().any(|s| *s < bet) {
+                    return None;
+                }
+                let node = match responses {
+                    [] => 1,
+                    [r] if r.seat == seats[0] && r.action == PlayerAction::Fold => 2,
+                    [r] if r.seat == seats[0] && r.is_call_like() && r.amount == bet => 3,
+                    _ => return None,
+                };
+                (bet, node)
+            }
             _ => return None,
         };
         if ctx.seat != seats[game::ACTOR[node]]
@@ -108,21 +128,37 @@ impl Request {
         {
             return None;
         }
+        // Keep the original button tree when its opening action really was in
+        // the model. All other observed opens start a fresh response-only tree.
+        let game = game::Tree {
+            pot,
+            bet,
+            first_odd: 2 - opener,
+            observed: opener != 2
+                || bet != default_bet
+                || bet < ctx.big_blind
+                || stacks.contains(&bet),
+        };
         let flop = Arc::new(flop_reach(ctx)?);
         let root = Arc::new(Root {
             board: ctx.board.clone(),
             seats,
             stacks,
             history: before.to_vec(),
-            pot,
-            bet,
+            game,
             big_blind: ctx.big_blind,
         });
-        let lines = Arc::new([
-            LineEvidence::after_river_check(ctx, seats[0]),
-            LineEvidence::after_river_check(ctx, seats[1]),
-            LineEvidence::before_river(ctx, seats[2]),
-        ]);
+        let lines = Arc::new(order.map(|i| {
+            if i < opener {
+                LineEvidence::after_river_check(ctx, ordered[i].seat)
+            } else if i == opener && game.observed {
+                // Only the other two seats can query this fixed open. Its
+                // public likelihood incorporates the actual wager once.
+                LineEvidence::new(ctx, ordered[i].seat)
+            } else {
+                LineEvidence::before_river(ctx, ordered[i].seat)
+            }
+        }));
         Some((
             Self {
                 root: root.clone(),
@@ -201,8 +237,8 @@ impl Request {
             rank += 1;
         }
         let joint = chance::joint(&rows, 8, deadline)?;
-        let policy = game::solve(&joint, root.pot, root.bet, deadline)?;
-        let certificate = audit::evaluate(&rows, &policy.p, root.pot, root.bet, deadline)?;
+        let policy = game::solve(&joint, root.game, deadline)?;
+        let certificate = audit::evaluate(&rows, &policy.p, root.game, deadline)?;
         // The exact per-pocket best response includes every bucket response.
         if certificate.gaps.iter().any(|&g| g > 0.0025) {
             return None;
@@ -320,7 +356,7 @@ impl Solved {
         let choose = draw < base + shift;
         let action = match (q.node, choose) {
             (0, true) => PlayerAction::Raise {
-                amount: Chips(self.root.bet),
+                amount: Chips(self.root.game.bet),
             },
             (0, false) => PlayerAction::Check,
             (_, true) => PlayerAction::Call,
@@ -328,6 +364,8 @@ impl Solved {
         };
         let source = if choose != (draw < base) {
             "three_way_river_overfolder"
+        } else if self.root.game.observed {
+            "three_way_river_observed_price"
         } else {
             "three_way_river_bucket_model"
         };

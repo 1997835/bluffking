@@ -1,18 +1,19 @@
 //! Two timescales: daily population recipe selection, live seat-specific reads
 //! still run through decide_with_opponents on EVERY action. No cards leave a hand.
 //! This is bounded empirical tuning, not an equilibrium solver or a win guarantee.
-use super::{BotPersona, PersonaProfile, PERSONA_ROSTER};
+use super::{river_model::prior::Prior, BotPersona, PersonaProfile, PERSONA_ROSTER};
 use chrono::{DateTime, NaiveDate, Utc};
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use std::sync::{LazyLock, RwLock};
 use uuid::Uuid;
 
+mod outcomes;
 mod storage;
 pub use storage::{record, run};
 
 // Bump for ANY recipe/decision/reward change; never compare incompatible recipes.
-pub const RECIPE_VERSION: i32 = 17;
+pub const RECIPE_VERSION: i32 = 19;
 const MODES: usize = 3;
 const ARMS: usize = 3;
 static POLICY: LazyLock<RwLock<Policy>> = LazyLock::new(|| RwLock::new(Policy::default()));
@@ -51,11 +52,17 @@ pub fn profile(persona: BotPersona, arm: u8) -> &'static PersonaProfile {
 struct Policy {
     run_date: Option<NaiveDate>,
     arms: [[u8; 7]; MODES],
+    river_prior: Prior,
 }
 impl Policy {
     fn valid(&self) -> bool {
-        self.arms.iter().flatten().all(|a| usize::from(*a) < ARMS)
+        self.river_prior.valid() && self.arms.iter().flatten().all(|a| usize::from(*a) < ARMS)
     }
+}
+
+/// Snapshot the committed champion once per independently solved river root.
+pub(super) fn river_prior() -> Prior {
+    POLICY.read().unwrap_or_else(|e| e.into_inner()).river_prior
 }
 
 #[derive(Clone, Debug)]

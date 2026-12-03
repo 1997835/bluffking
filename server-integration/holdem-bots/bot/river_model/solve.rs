@@ -2,8 +2,6 @@
 //! checks or bets. Facing a bet the other player folds or calls. Every
 //! compatible pair of exact pockets has its product-of-reaches chance weight.
 
-use std::time::Instant;
-
 #[derive(Clone, Copy)]
 pub(crate) struct Combo {
     pub cards: [u8; 2],
@@ -164,6 +162,24 @@ fn evaluate(rows: &[Combo], strategy: &[Strategy], pot: u32, bet: u32) -> Option
     Some(gaps)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Training<'a> {
+    FirstCertified,
+    RefineOnce,
+    /// Equal iteration budget when comparing two learned initial strategies.
+    Fixed(&'a super::prior::Prior),
+}
+
+/// Both players must be at least as well protected; require a measurable gain
+/// on at least one side before replacing an already usable strategy.
+pub(super) fn improves(gaps: [f64; 2], incumbent: [f64; 2]) -> bool {
+    gaps.iter().zip(incumbent).all(|(&new, old)| new <= old)
+        && gaps
+            .iter()
+            .zip(incumbent)
+            .any(|(&new, old)| new + 1e-9 < old)
+}
+
 /// Input rows are unique board-compatible pockets, with nonnegative finite
 /// weights. Only a strategy whose frozen root gap passes the quality gate
 /// is returned. The shared CPU worker also imposes an absolute deadline.
@@ -173,19 +189,25 @@ pub(crate) fn solve(
     bet: u32,
     limit: usize,
     gap: f64,
-    deadline: Instant,
+    training: Training<'_>,
+    mut within_budget: impl FnMut() -> bool,
 ) -> Option<Policy> {
     if rows.is_empty() || pot == 0 || bet == 0 {
         return None;
     }
-    let mut current = vec![[0.5; 4]; rows.len()];
+    let mut current = match training {
+        Training::Fixed(prior) => prior.actions(rows),
+        _ => vec![[0.5; 4]; rows.len()],
+    };
     let mut regrets = vec![[[0.; 2]; 4]; rows.len()];
     let mut sums = vec![[0.; 4]; rows.len()];
     let mut own_checks = vec![0.; rows.len()];
     let mut time_weight = 0.;
+    let mut certified = None;
+    let mut last = limit;
     for iteration in 1..=limit {
-        if Instant::now() >= deadline {
-            return None;
+        if !within_budget() {
+            break;
         }
         let t = iteration as f64;
         time_weight += t;
@@ -221,7 +243,9 @@ pub(crate) fn solve(
                 }
             }
         }
-        if iteration.is_power_of_two() || iteration == limit {
+        if iteration == last
+            || (!matches!(training, Training::Fixed(_)) && iteration.is_power_of_two())
+        {
             let avg: Vec<Strategy> = sums
                 .iter()
                 .enumerate()
@@ -239,25 +263,44 @@ pub(crate) fn solve(
                     })
                 })
                 .collect();
-            let gaps = evaluate(rows, &avg, pot, bet)?;
+            let Some(gaps) = evaluate(rows, &avg, pot, bet) else {
+                break;
+            };
             // Extra numerical slack covers cancellation in the sweeps. Input
             // mass is normalized and the live bet-to-pot ratio is bounded.
-            if gaps.iter().all(|x| *x + 1e-9 <= gap) && Instant::now() < deadline {
-                return Some(Policy {
+            if !within_budget() {
+                break;
+            }
+            if gaps.iter().all(|x| *x + 1e-9 <= gap)
+                && certified
+                    .as_ref()
+                    .is_none_or(|old: &Policy| improves(gaps, old.gaps))
+            {
+                if certified.is_none() && matches!(training, Training::RefineOnce) {
+                    // Train at most one extra checkpoint on the shared worker.
+                    last = limit.min(iteration.saturating_add(iteration.min(16)));
+                }
+                certified = Some(Policy {
                     actions: avg,
                     gaps,
                     iterations: iteration,
                 });
+                if matches!(training, Training::FirstCertified) {
+                    break;
+                }
+            }
+            if iteration == last {
+                break;
             }
         }
     }
-    None
+    certified
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Direct joint-deal tree evaluator. Maximise over each player's four
     /// pure contingent plans *after* summing over legal opposing pockets.
@@ -266,9 +309,14 @@ mod tests {
             let mut mass = 0.;
             let mut gain = 0.;
             for (i, mine) in rows.iter().enumerate() {
+                if mine.weight[p] == 0. {
+                    continue;
+                }
                 let mut plans = [0.; 5]; // frozen, then four pure responses
                 for (j, theirs) in rows.iter().enumerate() {
-                    if mine.cards.iter().any(|c| theirs.cards.contains(c)) {
+                    if theirs.weight[1 - p] == 0.
+                        || mine.cards.iter().any(|c| theirs.cards.contains(c))
+                    {
                         continue;
                     }
                     let w = mine.weight[p] * theirs.weight[1 - p];
@@ -354,7 +402,8 @@ mod tests {
                 bet,
                 512,
                 0.0025,
-                Instant::now() + Duration::from_secs(10),
+                Training::FirstCertified,
+                || true,
             )
             .unwrap();
             assert!(solved.iterations > 1);
@@ -370,18 +419,107 @@ mod tests {
     }
 
     #[test]
+    fn unfinished_refinement_keeps_the_first_certified_profile() {
+        let rows = ranges();
+        let mut first_checks = 0;
+        let first = solve(&rows, 20, 10, 256, 0.0025, Training::FirstCertified, || {
+            first_checks += 1;
+            true
+        })
+        .unwrap();
+        let mut all_checks = 0;
+        let refined = solve(&rows, 20, 10, 256, 0.0025, Training::RefineOnce, || {
+            all_checks += 1;
+            true
+        })
+        .unwrap();
+        assert!(improves(refined.gaps, first.gaps));
+        assert!(!improves([0.001, 0.0021], [0.002, 0.002]));
+        assert!(!improves(first.gaps, first.gaps));
+
+        // Expiry directly after admission or during the final audit must
+        // return precisely the strategy that was already certified.
+        for budget in [first_checks, all_checks - 1] {
+            let mut checks = 0;
+            let retained = solve(&rows, 20, 10, 256, 0.0025, Training::RefineOnce, || {
+                checks += 1;
+                checks <= budget
+            })
+            .unwrap();
+            assert_eq!(retained.actions, first.actions);
+            assert_eq!(retained.gaps, first.gaps);
+            assert_eq!(retained.iterations, first.iterations);
+        }
+    }
+
+    /// Full independent best responses enumerate all compatible pocket pairs
+    /// and all pure contingent plans. The longer calibration is opt-in.
+    #[test]
+    #[ignore = "offline exhaustive best-response calibration on real Hold'em roots"]
+    fn calibrate_heads_up_river_refinement() {
+        use crate::bot::river_model::tests::{game_at_flop, input, play};
+        use engine::{Chips, PlayerAction};
+        let mut promotions = 0;
+        for (seed, flop_bet, turn_bet) in [
+            (7, false, false),
+            (23, false, false),
+            (37, true, false),
+            (47, false, true),
+            (71, true, true),
+            (89, true, true),
+        ] {
+            let mut game = game_at_flop(seed);
+            for in_position_bets in [flop_bet, turn_bet] {
+                play(&mut game, PlayerAction::Check);
+                if in_position_bets {
+                    let amount = game.snapshot().pot.0.div_ceil(2);
+                    play(
+                        &mut game,
+                        PlayerAction::Raise {
+                            amount: Chips(amount),
+                        },
+                    );
+                    play(&mut game, PlayerAction::Call);
+                } else {
+                    play(&mut game, PlayerAction::Check);
+                }
+            }
+            let (request, _) = input(&game).unwrap();
+            let start = Instant::now();
+            let solved = request.solve(start + Duration::from_millis(400)).unwrap();
+            let elapsed = start.elapsed();
+            let root = &solved.root;
+            let first = solve(
+                &solved.rows,
+                root.pot,
+                root.bet,
+                256,
+                0.0025,
+                Training::FirstCertified,
+                || true,
+            )
+            .unwrap();
+            let before = exhaustive(&solved.rows, &first.actions, root.pot, root.bet);
+            let after = exhaustive(&solved.rows, &solved.policy.actions, root.pot, root.bet);
+            for i in 0..2 {
+                assert!((before[i] - first.gaps[i]).abs() < 1e-10);
+                assert!((after[i] - solved.policy.gaps[i]).abs() < 1e-10);
+                assert!(after[i] <= before[i] + 1e-10);
+            }
+            if solved.policy.iterations > first.iterations {
+                assert!(improves(after, before));
+                promotions += 1;
+            }
+            eprintln!("seed={seed} flop_bet={flop_bet} turn_bet={turn_bet} iterations={}->{} gaps_pot={before:.6?}->{after:.6?} worker={elapsed:?}", first.iterations, solved.policy.iterations);
+        }
+        assert!(promotions > 0);
+    }
+
+    #[test]
     fn refused_solutions_have_no_action_policy() {
         let rows = ranges();
-        assert!(solve(
-            &rows,
-            20,
-            10,
-            1,
-            1e-9,
-            Instant::now() + Duration::from_secs(1)
-        )
-        .is_none());
-        assert!(solve(&rows, 20, 10, 256, 0.0025, Instant::now()).is_none());
+        assert!(solve(&rows, 20, 10, 1, 1e-9, Training::FirstCertified, || true).is_none());
+        assert!(solve(&rows, 20, 10, 256, 0.0025, Training::RefineOnce, || false).is_none());
         let no_compatible = [Combo {
             cards: [1, 2],
             rank: 1,
@@ -393,7 +531,8 @@ mod tests {
             10,
             4,
             0.0025,
-            Instant::now() + Duration::from_secs(1)
+            Training::FirstCertified,
+            || true
         )
         .is_none());
     }

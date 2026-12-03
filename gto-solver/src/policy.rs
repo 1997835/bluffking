@@ -148,14 +148,24 @@ impl SolvedPostflop {
     /// Solve and admit a baseline only after its measured root error meets the
     /// requested bound. An iteration/deadline stop is not silently admitted.
     /// Use on an isolated compute worker, never on the async game actor.
-    pub fn solve(mut request: SolveRequest, ctl: &SolveControl) -> Result<Self, PolicyError> {
+    pub fn solve(request: SolveRequest, ctl: &SolveControl) -> Result<Self, PolicyError> {
+        Self::solve_with_root_lead(request, ctl, None)
+    }
+
+    /// Optionally add an exact opening OOP wager to the root action menu.
+    /// The reported quality is measured after adding the size and its children.
+    pub fn solve_with_root_lead(
+        mut request: SolveRequest,
+        ctl: &SolveControl,
+        lead: Option<i32>,
+    ) -> Result<Self, PolicyError> {
         let target = request.limits.target_exploitability_pct_of_pot;
         if !target.is_finite() || target < 0.0 || request.limits.max_iterations == 0 {
             return Err(PolicyError::InvalidQualityTarget);
         }
         // Hero is a later lookup only, never an input to the equilibrium.
         request.hero = None;
-        let (game, run) = solve_game(&request, ctl)?;
+        let (game, run) = solve_game_with_lead(&request, ctl, lead)?;
         let fraction = run.exploitability / request.starting_pot as f32;
         if run.stop != SolveStop::Converged
             || !fraction.is_finite()

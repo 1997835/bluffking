@@ -56,10 +56,10 @@ pub const MAX_ROUNDS: u8 = 10;
 /// 比牌 price in call units; the room creator picks 1..=MAX.
 pub const DEFAULT_COMPARE_MULT: u64 = 2;
 pub const MAX_COMPARE_MULT: u64 = 5;
-pub const STRAIGHT_FLUSH_BONUS_ANTES: u64 = 5;
-pub const LEOPARD_BONUS_ANTES: u64 = 10;
+pub const STRAIGHT_FLUSH_BONUS_ANTES: u64 = 10;
+pub const LEOPARD_BONUS_ANTES: u64 = 20;
 
-pub const MAX_BONUS_ANTES: u64 = 100;
+pub const MAX_BONUS_ANTES: u64 = 30;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct BonusConfig {
@@ -473,10 +473,12 @@ impl Hand {
     /// `None` while the seat may still win or bet.
     pub fn folded_exposure(&self, seat: usize) -> Option<u64> {
         let p = self.participant(seat).filter(|p| p.folded)?;
-        let bonus = self
-            .cfg
-            .ante
-            .saturating_mul(self.cfg.bonus.straight_flush.max(self.cfg.bonus.leopard));
+        let mult = if self.cfg.five_pick {
+            0
+        } else {
+            self.cfg.bonus.straight_flush.max(self.cfg.bonus.leopard)
+        };
+        let bonus = self.cfg.ante.saturating_mul(mult);
         Some(p.contributed.saturating_add(bonus).min(p.stack_start))
     }
 
@@ -829,16 +831,26 @@ impl Hand {
         // including folds. Only uncommitted table chips can pay; no debt,
         // wallet top-up or extra pot contribution is created. Ties pay none,
         // nor do hands made with a 赖子 unless the room enables it.
+        // Table stakes run both ways: the winner collects from each seat at
+        // most the uncommitted chips it holds itself, which is all that seat
+        // could have collected from it. A short or all-in stack therefore
+        // cannot take full bonuses from deep stacks while risking none.
         let bonus = if let [winner] = winners.as_slice() {
             let category = self.players[*winner].value.category;
             let mult = match category {
+                // 五选三 pays no bonus, whatever an open room was created with.
+                _ if self.cfg.five_pick => 0,
                 _ if self.players[*winner].value.wild && !self.cfg.wild_bonus => 0,
                 Category::StraightFlush => self.cfg.bonus.straight_flush,
                 Category::Leopard => self.cfg.bonus.leopard,
                 _ => 0,
             };
-            if mult > 0 {
-                let due = self.cfg.ante.saturating_mul(mult);
+            let behind = {
+                let w = &self.players[*winner];
+                w.stack_start.saturating_sub(w.contributed)
+            };
+            if mult > 0 && behind > 0 {
+                let due = self.cfg.ante.saturating_mul(mult).min(behind);
                 let mut payments = Vec::with_capacity(n - 1);
                 let mut amount = 0;
                 for (i, p) in self.players.iter().enumerate() {

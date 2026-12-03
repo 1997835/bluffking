@@ -99,6 +99,40 @@ pub(super) fn for_solve(req: &Request) -> Option<([String; 2], f64)> {
     if tail_loss > 0.005 {
         return None;
     }
+    if req.root_lead.is_some() {
+        // The additional turn branch is more expensive. Trim each side's
+        // prefix separately: a narrow 5-bet range need not carry as many
+        // exact pockets as its opponent. Recheck the joint blocker-weighted
+        // mass after each candidate cut and retain the same error allowance.
+        for actor in 0..2 {
+            let loss_limit = if actor == 0 {
+                (tail_loss + 0.005) / 2.
+            } else {
+                0.005
+            };
+            let min_mass = full * (1. - loss_limit / span);
+            let mut lo = 1;
+            let mut hi = previous;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                for (pos, &i) in ordered[actor][..previous].iter().enumerate() {
+                    keep[i][actor] = pos < mid && rows[i].weight[actor] > 0.;
+                }
+                if joint_mass(&rows, &keep) >= min_mass {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            for (pos, &i) in ordered[actor][..previous].iter().enumerate() {
+                keep[i][actor] = pos < lo && rows[i].weight[actor] > 0.;
+            }
+        }
+        tail_loss = (1. - joint_mass(&rows, &keep) / full).clamp(0., 1.) * span;
+        if tail_loss > 0.005 {
+            return None;
+        }
+    }
     let mut ranges = [String::new(), String::new()];
     for (r, k) in rows.iter().zip(keep) {
         for (p, text) in ranges.iter_mut().enumerate() {

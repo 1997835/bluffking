@@ -10,6 +10,7 @@ use rand::{rngs::StdRng, Rng};
 use std::{sync::Arc, time::Instant};
 
 mod folded;
+pub(in crate::bot) mod prior;
 pub(crate) mod solve;
 use solve::{Combo, IP_CALL, IP_OPEN, OOP_CALL, OOP_OPEN};
 
@@ -63,6 +64,57 @@ pub(super) fn known_mask(board: &BoardCards) -> u64 {
         .all_cards()
         .iter()
         .fold(0u64, |m, &c| m | (1u64 << index(c)))
+}
+
+fn ranked_rows(
+    board: &BoardCards,
+    weight: impl Fn(HoleCards) -> Option<[f64; 2]>,
+) -> Option<Vec<Combo>> {
+    let be = engine::eval::board_eval(board);
+    let known = known_mask(board);
+    let mut sorted = Vec::with_capacity(1081);
+    let mut total = [0.; 2];
+    for a in 0..52 {
+        if known & (1u64 << a) != 0 {
+            continue;
+        }
+        for b in a + 1..52 {
+            if known & (1u64 << b) != 0 {
+                continue;
+            }
+            let hole = HoleCards::new(card(a), card(b));
+            let weight = weight(hole)?;
+            for player in 0..2 {
+                if !weight[player].is_finite() || weight[player] < 0. {
+                    return None;
+                }
+                total[player] += weight[player];
+            }
+            sorted.push((engine::eval::rank_with_board(&be, &hole), [a, b], weight));
+        }
+    }
+    if total.iter().any(|&w| w <= 0.) {
+        return None;
+    }
+    sorted.sort_unstable_by_key(|&(rank, cards, _)| (rank, cards));
+    let mut rank = 0u32;
+    let mut previous = None;
+    Some(
+        sorted
+            .into_iter()
+            .map(|(value, cards, weights)| {
+                if previous != Some(value) {
+                    rank += 1;
+                    previous = Some(value);
+                }
+                Combo {
+                    cards,
+                    rank,
+                    weight: [weights[0] / total[0], weights[1] / total[1]],
+                }
+            })
+            .collect(),
+    )
 }
 
 impl Request {
@@ -180,56 +232,35 @@ impl Request {
     }
 
     pub(crate) fn solve(self, deadline: Instant) -> Option<Solved> {
+        self.solve_with_prior(deadline, &super::learning::river_prior())
+    }
+
+    fn solve_with_prior(self, deadline: Instant, prior: &prior::Prior) -> Option<Solved> {
         if Instant::now() >= deadline {
             return None;
         }
         let root = self.root;
-        let be = engine::eval::board_eval(&root.board);
-        let known = known_mask(&root.board);
-        let mut sorted = Vec::with_capacity(1081);
-        let mut total = [0.; 2];
-        for a in 0..52 {
-            if known & (1u64 << a) != 0 {
-                continue;
-            }
-            for b in a + 1..52 {
-                if known & (1u64 << b) != 0 {
-                    continue;
-                }
-                let hole = HoleCards::new(card(a), card(b));
-                let mut weight = [0.; 2];
-                for (player, w) in weight.iter_mut().enumerate() {
-                    *w = self.flop.weight(root.seats[player], hole)?
-                        * self.lines[player].weight(hole);
-                    if !w.is_finite() || *w < 0. {
-                        return None;
-                    }
-                    total[player] += *w;
-                }
-                sorted.push((engine::eval::rank_with_board(&be, &hole), [a, b], weight));
-            }
+        let rows = ranked_rows(&root.board, |hole| {
+            Some([
+                self.flop.weight(root.seats[0], hole)? * self.lines[0].weight(hole),
+                self.flop.weight(root.seats[1], hole)? * self.lines[1].weight(hole),
+            ])
+        })?;
+        // A folded pocket changes the joint chance distribution. Preserve
+        // the worker budget for that separate exact audit below.
+        let training = if root.folders.is_empty() {
+            solve::Training::RefineOnce
+        } else {
+            solve::Training::FirstCertified
+        };
+        let mut policy = solve::solve(&rows, root.pot, root.bet, 256, 0.0025, training, || {
+            Instant::now() < deadline
+        })?;
+        if root.folders.is_empty() && root.bet == root.pot.div_ceil(2) {
+            policy = prior.challenge(&rows, root.pot, root.bet, policy, || {
+                Instant::now() < deadline
+            });
         }
-        if total.iter().any(|&w| w <= 0.) {
-            return None;
-        }
-        sorted.sort_unstable_by_key(|&(rank, cards, _)| (rank, cards));
-        let mut rank = 0u32;
-        let mut previous = None;
-        let rows: Vec<_> = sorted
-            .into_iter()
-            .map(|(value, cards, weights)| {
-                if previous != Some(value) {
-                    rank += 1;
-                    previous = Some(value);
-                }
-                Combo {
-                    cards,
-                    rank,
-                    weight: [weights[0] / total[0], weights[1] / total[1]],
-                }
-            })
-            .collect();
-        let mut policy = solve::solve(&rows, root.pot, root.bet, 256, 0.0025, deadline)?;
         let folder = if !root.folders.is_empty() {
             // Factorized CFR supplies a candidate. Admit it only after each
             // player's exact best response under the joint live and folded prior.
@@ -249,6 +280,121 @@ impl Request {
             policy,
             folder,
         })
+    }
+}
+
+/// Estimated probability of continuing to an ordinary heads-up half-pot open.
+/// Observations contain folds vs. continues. In this tree a continue is a call.
+struct CallInterval {
+    low: f64,
+    high: f64,
+}
+
+impl CallInterval {
+    fn personal(model: &OpponentModel<'_>, responder: u8) -> Option<Self> {
+        let folds = model
+            .river_response_stats(responder)?
+            .river_half_pot_folds?[0];
+        let n = u32::from(folds.opportunities);
+        if !(20..=32).contains(&n) {
+            return None;
+        }
+        let mask = u32::MAX >> (32 - n);
+        if folds.recent & !mask != 0 {
+            return None;
+        }
+        let calls = ShoveRead {
+            recent: !folds.recent & mask,
+            ..folds
+        };
+        let sample = model.min_cbet_sample.max(20);
+        let low = calls.lower_frequency(sample)?.clamp(0., 1.);
+        let low_fold = folds.lower_frequency(sample)?.clamp(0., 1.);
+        (low > 0.70 || low_fold > 0.62).then_some(Self {
+            low,
+            high: 1. - low_fold,
+        })
+    }
+    fn bet_values(&self, prob: [f64; 3], called: [f64; 3]) -> [f64; 2] {
+        // Any assignment of calls to the compatible pockets is admissible.
+        // Relative to a fold (pot = 1), a called loss or tie costs chips and
+        // a called win earns more. Each extremum fills the favorable outcomes
+        // first, at the admissible call rate giving that extremum.
+        let bet_value = |order: [usize; 3], desired: f64| {
+            let mut remaining = desired.clamp(self.low, self.high);
+            let mut value = 1.;
+            for i in order {
+                let take = remaining.min(prob[i]);
+                value += take * (called[i] - 1.);
+                remaining -= take;
+            }
+            value
+        };
+        [
+            bet_value([0, 1, 2], prob[0] + prob[1]),
+            bet_value([2, 1, 0], prob[2]),
+        ]
+    }
+}
+
+#[derive(Default)]
+struct OpeningRange {
+    // Compatible opponent mass by hero outcome: loss, tie, win. Includes the
+    // opponent's preceding check when hero is in position.
+    deals: [f64; 3],
+    // Part of each outcome's mass that opens when hero checks out of position.
+    bet_after_check: [f64; 3],
+}
+
+impl OpeningRange {
+    fn shift(
+        &self,
+        calls: CallInterval,
+        pot: u32,
+        bet: u32,
+        player: usize,
+    ) -> Option<(f64, &'static str)> {
+        let total = self.deals.iter().sum::<f64>();
+        if total <= 0. {
+            return None;
+        }
+        let prob = self.deals.map(|w| w / total);
+        let facing = self.bet_after_check.map(|w| w / total);
+        let pot = f64::from(pot);
+        let wager = f64::from(bet) / pot;
+        let odd_chip = if player == 0 { 0.5 } else { -0.5 } * (pot % 2.) / pot;
+        let checked_down = [0., 0.5 + odd_chip, 1.];
+        let called = [-wager, 0.5 + odd_chip, 1. + wager];
+        let mut check_back = 0.;
+        let mut check_call = 0.;
+        for i in 0..3 {
+            check_back += (prob[i] - facing[i]) * checked_down[i];
+            check_call += facing[i] * called[i];
+        }
+        // If hero checks OOP, the model retains the opponent's opening policy.
+        // Bound either subsequent hero response, including a fallback after a
+        // personal read actually changed a sampled bet to a check.
+        let check_low = check_back + check_call.min(0.);
+        let check_high = check_back + check_call.max(0.);
+
+        let [bet_low, bet_high] = calls.bet_values(prob, called);
+        let equity = prob[2] + 0.5 * prob[1];
+        // A per-hand shift of d changes expected chips against any fixed
+        // opponent in this tree by at most d * (pot + 2 * bet), the full span
+        // of river payoffs. Limit downside even if the Wilson interval misses.
+        let shift = 0.02 / (1. + 2. * wager);
+        let margin = 0.01;
+        if calls.low > 0.70 {
+            if equity <= 0.20 && check_low - bet_high > margin {
+                return Some((-shift, "hu_river_station_restrain"));
+            }
+            if equity >= 0.65 && bet_low - check_high > margin {
+                return Some((shift, "hu_river_station_value"));
+            }
+        } else if equity <= 0.20 && bet_low - check_high > margin {
+            return Some((shift, "hu_river_overfolder_bluff"));
+        }
+        None
     }
 }
 
@@ -297,30 +443,10 @@ impl Solved {
                     && self.root.bet == self.root.pot.div_ceil(2)
                     && self.root.stacks.iter().all(|&stack| stack > self.root.bet)
             })
-            .and_then(|m| {
-                let stats = m.river_response_stats(self.root.seats[1 - player])?;
-                let folds = stats.river_half_pot_folds?[0];
-                let n = u32::from(folds.opportunities);
-                if !(20..=32).contains(&n) {
-                    return None;
-                }
-                let sample = m.min_cbet_sample.max(20);
-                let continues = ShoveRead {
-                    recent: !folds.recent & (u32::MAX >> (32 - n)),
-                    ..folds
-                };
-                if folds.lower_frequency(sample)? > 0.62 {
-                    Some(true)
-                } else if continues.lower_frequency(sample)? > 0.70 {
-                    Some(false)
-                } else {
-                    None
-                }
-            });
+            .and_then(|m| CallInterval::personal(m, self.root.seats[1 - player]));
         let mut all = 0.;
         let mut reached = 0.;
-        let mut checked = [0.; 2];
-        let mut called = [0.; 2];
+        let mut opening = OpeningRange::default();
         let dead = self.folder.as_ref().map(|f| f.excluding(cards));
         for (j, (row, p)) in self.likelihoods(opponent_node).enumerate() {
             if row.cards.iter().any(|c| cards.contains(c)) {
@@ -335,22 +461,15 @@ impl Solved {
             all += w;
             reached += w * branch;
             if read.is_some() {
-                let opponent = self.policy.actions[j];
-                let check = if node == OOP_OPEN {
-                    1. - opponent[IP_OPEN]
-                } else {
-                    branch
+                let outcome = match self.rows[i].rank.cmp(&row.rank) {
+                    std::cmp::Ordering::Less => 0,
+                    std::cmp::Ordering::Equal => 1,
+                    std::cmp::Ordering::Greater => 2,
                 };
-                let call = branch * opponent[if node == OOP_OPEN { IP_CALL } else { OOP_CALL }];
-                let equity = match self.rows[i].rank.cmp(&row.rank) {
-                    std::cmp::Ordering::Less => 0.,
-                    std::cmp::Ordering::Equal => 0.5,
-                    std::cmp::Ordering::Greater => 1.,
-                };
-                checked[0] += w * check * equity;
-                checked[1] += w * check;
-                called[0] += w * call * equity;
-                called[1] += w * call;
+                opening.deals[outcome] += w * branch;
+                if node == OOP_OPEN {
+                    opening.bet_after_check[outcome] += w * self.policy.actions[j][IP_OPEN];
+                }
             }
         }
         // A frozen policy's root gap alone cannot validate a vanishingly
@@ -364,22 +483,9 @@ impl Solved {
         } else {
             "hu_river_line_model"
         };
-        let (offset, label) = if checked[1] > 0. && checked[0] <= 0.20 * checked[1] {
-            match read {
-                Some(true) => (0.1, "hu_river_overfolder_bluff"),
-                Some(false) => (-0.1, "hu_river_station_restrain"),
-                None => (0., baseline),
-            }
-        } else if read == Some(false)
-            && checked[1] > 0.
-            && checked[0] >= 0.75 * checked[1]
-            && called[1] > 0.
-            && called[0] >= 0.65 * called[1]
-        {
-            (0.1, "hu_river_station_value")
-        } else {
-            (0., baseline)
-        };
+        let (offset, label) = read
+            .and_then(|calls| opening.shift(calls, self.root.pot, self.root.bet, player))
+            .unwrap_or((0., baseline));
         // One draw identifies actual changes to the baseline, including a
         // station turning a sampled weak bluff into a check.
         let draw: f64 = rng.gen();

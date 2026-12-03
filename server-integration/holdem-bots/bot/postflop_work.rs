@@ -1,15 +1,21 @@
 //! Optional postflop solves run inside the ordinary think pause. Lifecycle
 //! processing and the advertised deadline never wait for a solver result.
 
-use super::{multiway_river_model, river_model, turn_model, DecisionContext, OpponentModel};
+use super::{
+    multiway_river_model, river_model, terminal_range, turn_model, DecisionContext, OpponentModel,
+};
 use engine::{PlayerAction, Street};
 use rand::rngs::StdRng;
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, Semaphore};
 
 static WORKERS: Semaphore = Semaphore::const_new(1);
+#[cfg(test)]
+pub(super) static TEST_WORKER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const MAX_WORK: Duration = Duration::from_millis(400);
 const TURN: &str = "hu_turn_jam_model";
+const SIZED_TURN: &str = "hu_turn_sized_model";
+const SIZED_RIVER: &str = "hu_turn_sized_river";
 const TURN_RIVER: &str = "hu_turn_jam_river";
 
 fn submit<T: Send + 'static>(
@@ -65,12 +71,14 @@ impl<T> Outcome<T> {
 }
 
 pub(crate) enum Pending {
+    TerminalRange(oneshot::Receiver<Option<PlayerAction>>),
     River(river_model::Query),
     ThreeWay(multiway_river_model::Query),
     Turn(oneshot::Receiver<Option<turn_model::Decision>>, Street),
 }
 
 pub(crate) enum Policy<'a> {
+    TerminalRange(PlayerAction),
     River(&'a river_model::Solved, river_model::Query),
     ThreeWay(
         &'a multiway_river_model::Solved,
@@ -86,14 +94,16 @@ impl Policy<'_> {
         model: Option<&OpponentModel<'_>>,
     ) -> Option<(PlayerAction, &'static str)> {
         match self {
+            Self::TerminalRange(action) => Some((action, "hu_terminal_range_ev")),
             Self::River(solved, query) => solved.decision(query, rng, model),
             Self::ThreeWay(solved, query) => solved.decision(query, rng, model),
             Self::Turn(decision, street) => Some((
                 decision.sample(rng),
-                if street == Street::Turn {
-                    TURN
-                } else {
-                    TURN_RIVER
+                match (decision.sized, street) {
+                    (true, Street::Turn) => SIZED_TURN,
+                    (true, _) => SIZED_RIVER,
+                    (false, Street::Turn) => TURN,
+                    (false, _) => TURN_RIVER,
                 },
             )),
         }
@@ -113,10 +123,24 @@ impl Hand {
     ) -> Option<Pending> {
         let prior_river_fallback =
             ctx.street == Street::River && self.river_off_policy.contains(&ctx.seat);
+        // A new optional turn continuation must not reserve the single worker
+        // ahead of an already-admissible independent river root.
+        let prior_turn_continuation = self.turn_seats.contains(&ctx.seat)
+            && ctx.street_actions.iter().any(|(seat, _)| *seat == ctx.seat);
+        let river =
+            (!prior_river_fallback && !prior_turn_continuation && ctx.street == Street::River)
+                .then(|| river_model::Request::from_context(ctx))
+                .flatten();
         let turn = match ctx.street {
-            Street::Turn if self.admits_turn(ctx) => turn_model::Request::from_context(ctx),
+            Street::Turn if self.admits_turn(ctx) => turn_model::Request::from_context(ctx)
+                .or_else(|| turn_model::Request::sized_turn(ctx)),
             Street::River if !prior_river_fallback && self.turn_seats.contains(&ctx.seat) => {
-                turn_model::Request::after_turn(ctx)
+                turn_model::Request::after_turn(ctx).or_else(|| {
+                    river
+                        .is_none()
+                        .then(|| turn_model::Request::sized_turn(ctx))
+                        .flatten()
+                })
             }
             _ => None,
         };
@@ -128,6 +152,12 @@ impl Hand {
                 Some(decision)
             })?;
             return Some(Pending::Turn(recv, ctx.street));
+        }
+
+        if let Some(request) = terminal_range::Request::from_context(ctx) {
+            return Some(Pending::TerminalRange(submit(move |deadline| {
+                request.solve(deadline)
+            })?));
         }
 
         if let Some((request, query)) = multiway_river_model::Request::from_context(ctx) {
@@ -162,7 +192,7 @@ impl Hand {
         if prior_river_fallback {
             return None;
         }
-        let (request, query) = river_model::Request::from_context(ctx)?;
+        let (request, query) = river?;
         if self
             .river
             .as_ref()
@@ -184,6 +214,7 @@ impl Hand {
 
     pub(crate) fn result(&mut self, pending: Option<Pending>) -> Option<Policy<'_>> {
         match pending? {
+            Pending::TerminalRange(mut recv) => Some(Policy::TerminalRange(recv.try_recv().ok()??)),
             Pending::River(query) => Some(Policy::River(self.river.as_mut()?.1.ready()?, query)),
             Pending::ThreeWay(query) => {
                 Some(Policy::ThreeWay(self.three_way.as_mut()?.1.ready()?, query))
@@ -197,6 +228,7 @@ impl Hand {
             && !matches!(
                 source,
                 TURN_RIVER
+                    | SIZED_RIVER
                     | "hu_river_line_model"
                     | "hu_river_folded_range_model"
                     | "three_way_river_bucket_model"
@@ -205,9 +237,12 @@ impl Hand {
         {
             self.river_off_policy.push(seat);
         }
+        if street == Street::River && !matches!(source, TURN_RIVER | SIZED_RIVER) {
+            self.turn_seats.retain(|&s| s != seat);
+        }
         if street == Street::Turn {
             self.turn_seats.retain(|&s| s != seat);
-            if source == TURN {
+            if matches!(source, TURN | SIZED_TURN) {
                 self.turn_seats.push(seat);
             }
         }
@@ -222,6 +257,7 @@ mod tests {
 
     #[tokio::test]
     async fn actual_river_decision_uses_admitted_worker_and_reuses_the_public_root() {
+        let _guard = TEST_WORKER.lock().await;
         let mut hand = GameHand::new_with_rng(
             vec![
                 (PlayerId(30), Chips(1000), 4),
@@ -243,6 +279,17 @@ mod tests {
             play(&mut hand, PlayerAction::Check);
         }
         let mut work = Hand::default();
+        // Even if this seat reached the river using the larger turn tree, its
+        // expensive optional re-solve cannot preempt the available river job.
+        snapshot_with(
+            &hand,
+            |_| {},
+            |ctx| {
+                assert!(turn_model::Request::after_turn(ctx).is_none());
+                assert!(turn_model::Request::sized_turn(ctx).is_some());
+                work.record(ctx.seat, Street::Turn, SIZED_TURN);
+            },
+        );
         let pending = snapshot_with(&hand, |_| {}, |ctx| work.prepare(ctx, None));
         // The test synchronizes with completion; the production room calls
         // try_recv just once when its existing think pause ends.

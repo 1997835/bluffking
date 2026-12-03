@@ -4,12 +4,12 @@ use engine::{GameHand, PlayerId, PokerRng};
 use rand::SeedableRng;
 use std::time::Duration;
 
-fn play(game: &mut GameHand, action: PlayerAction) {
+pub(super) fn play(game: &mut GameHand, action: PlayerAction) {
     game.apply_action(game.snapshot().current_actor.unwrap(), action)
         .unwrap();
 }
 
-fn game_at_river(seed: u8) -> GameHand {
+pub(super) fn game_at_flop(seed: u8) -> GameHand {
     let mut game = GameHand::new_with_rng(
         vec![
             (PlayerId(100), Chips(1000), 0),
@@ -23,13 +23,18 @@ fn game_at_river(seed: u8) -> GameHand {
     game.start().unwrap();
     play(&mut game, PlayerAction::Raise { amount: Chips(25) });
     play(&mut game, PlayerAction::Call);
+    game
+}
+
+fn game_at_river(seed: u8) -> GameHand {
+    let mut game = game_at_flop(seed);
     while game.snapshot().street != Street::River {
         play(&mut game, PlayerAction::Check);
     }
     game
 }
 
-fn input(game: &GameHand) -> Option<(Request, Query)> {
+pub(super) fn input(game: &GameHand) -> Option<(Request, Query)> {
     snapshot_with(game, |_| {}, |ctx| Request::from_context(ctx))
 }
 
@@ -148,25 +153,36 @@ fn mixed_real_river_policy_requires_the_observed_responder_and_price_to_deviate(
     // Find actual mixed pockets in this frozen full-range solution; draw
     // between adjacent frequencies so an overlay can change the action.
     let mut examples = [None; 3];
+    let max_shift = 0.02 / (1. + 2. * f64::from(solved.root.bet) / f64::from(solved.root.pot));
     for (i, (row, p)) in solved.likelihoods(node).enumerate() {
         if row.weight[0] <= 0. || !(0.10..=0.90).contains(&p) {
             continue;
         }
         let hole = HoleCards::new(card(row.cards[0]), card(row.cards[1]));
         for (j, model, label, shift) in [
-            (0, read(&folds, owner), "hu_river_overfolder_bluff", 0.1),
+            (
+                0,
+                read(&folds, owner),
+                "hu_river_overfolder_bluff",
+                max_shift,
+            ),
             (
                 1,
                 read(&continues, owner),
                 "hu_river_station_restrain",
-                -0.1,
+                -max_shift,
             ),
-            (2, read(&continues, owner), "hu_river_station_value", 0.1),
+            (
+                2,
+                read(&continues, owner),
+                "hu_river_station_value",
+                max_shift,
+            ),
         ] {
             if examples[j].is_some() {
                 continue;
             }
-            let seed = (0..1000u64)
+            let seed = (0..5000u64)
                 .find(|&seed| {
                     let draw: f64 = StdRng::seed_from_u64(seed).gen();
                     (draw < p) != (draw < p + shift)
@@ -208,6 +224,77 @@ fn mixed_real_river_policy_requires_the_observed_responder_and_price_to_deviate(
         result(&solved, hole, seed, Some(&read(&folds, owner))).unwrap(),
         result(&solved, hole, seed, None).unwrap()
     );
+}
+
+#[test]
+fn river_bet_ev_bounds_match_every_allocation_of_calls_to_pockets() {
+    // Direct deals, whole chips, and an odd pot. Test intervals on both sides
+    // of the internal extrema (including intervals crossing them).
+    let pot = 9.;
+    let bet = 5.;
+    let counts = [4, 3, 3];
+    let prob = counts.map(|n| f64::from(n) / 10.);
+    for check_tie in [4., 5.] {
+        let called = [-bet, check_tie, pot + bet];
+        for lo in 0..=10 {
+            for hi in lo..=10 {
+                let interval = CallInterval {
+                    low: f64::from(lo) / 10.,
+                    high: f64::from(hi) / 10.,
+                };
+                let bounds = interval.bet_values(prob, called.map(|v| v / pot));
+                let mut low = f64::INFINITY;
+                let mut high = f64::NEG_INFINITY;
+                for losses in 0..=counts[0] {
+                    for splits in 0..=counts[1] {
+                        for wins in 0..=counts[2] {
+                            let n = losses + splits + wins;
+                            if (lo..=hi).contains(&n) {
+                                let value = (f64::from(10 - n) * pot - f64::from(losses) * bet
+                                    + f64::from(splits) * check_tie
+                                    + f64::from(wins) * (pot + bet))
+                                    / (10. * pot);
+                                low = low.min(value);
+                                high = high.max(value);
+                            }
+                        }
+                    }
+                }
+                assert!((bounds[0] - low).abs() < 1e-12);
+                assert!((bounds[1] - high).abs() < 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn river_shift_requires_margin_throughout_the_interval_and_after_check() {
+    let station = |low| CallInterval { low, high: 0.99 };
+    let mut weak = OpeningRange {
+        deals: [80., 0., 20.],
+        bet_after_check: [0.; 3],
+    };
+    // The player continues often, but their weakest calls can make this bluff
+    // profitable near the low end. Restraining it would be speculative.
+    assert!(weak.shift(station(0.72), 100, 50, 1).is_none());
+    let (shift, label) = weak.shift(station(0.89), 100, 50, 1).unwrap();
+    assert_eq!(label, "hu_river_station_restrain");
+    assert!((shift + 0.01).abs() < 1e-12);
+    // OOP, a check can invite a bet. If hero subsequently pays off that bet,
+    // the same proposed check no longer has a positive lower EV margin.
+    weak.bet_after_check = weak.deals;
+    assert!(weak.shift(station(0.89), 100, 50, 0).is_none());
+
+    let value = OpeningRange {
+        deals: [35., 0., 65.],
+        bet_after_check: [0.; 3],
+    };
+    assert!(value.shift(station(0.705), 100, 50, 1).is_none());
+    let (shift, label) = value.shift(station(0.89), 99, 50, 1).unwrap();
+    assert_eq!(label, "hu_river_station_value");
+    // Even if the read is wrong, the maximum modeled payoff span bounds the
+    // loss of the changed probability mass. An odd pot rounds the wager up.
+    assert!((shift * (99. + 2. * 50.) - 0.02 * 99.).abs() < 1e-12);
 }
 
 #[test]

@@ -5,7 +5,7 @@
 //! The final term corrects identical pockets being subtracted twice.
 use super::{
     chance::{Hand, K},
-    game::ACTOR,
+    game::{Tree, ACTOR},
 };
 use std::time::Instant;
 
@@ -159,9 +159,14 @@ fn branch(filter: i8, bucket: usize, p: &[[f64; K]; 4]) -> f64 {
         1. - v
     }
 }
-fn share(total: u64, hero: usize, ties: &[usize]) -> f64 {
+fn share(total: u64, hero: usize, ties: &[usize], first_odd: usize) -> f64 {
     let n = 1 + ties.len() as u64;
-    (total / n + u64::from((ties.iter().filter(|&&s| s < hero).count() as u64) < total % n)) as f64
+    let priority = |seat| (seat + 3 - first_odd) % 3;
+    let earlier = ties
+        .iter()
+        .filter(|&&s| priority(s) < priority(hero))
+        .count() as u64;
+    (total / n + u64::from(earlier < total % n)) as f64
 }
 pub(super) struct Certificate {
     pub gaps: [f64; 3],
@@ -174,32 +179,37 @@ pub(super) struct Certificate {
 pub(super) fn evaluate(
     rows: &[Hand],
     p: &[[f64; K]; 4],
-    pot: u32,
-    bet: u32,
+    tree: Tree,
     deadline: Instant,
 ) -> Option<Certificate> {
-    integrate(rows, p, pot, bet, &LEAVES, deadline)
+    let leaves = if tree.observed { &LEAVES[5..] } else { &LEAVES };
+    integrate(rows, p, tree, leaves, deadline)
 }
 
 pub(super) fn opening_values(
     rows: &[Hand],
     p: &[[f64; K]; 4],
-    pot: u32,
-    bet: u32,
+    tree: Tree,
     deadline: Instant,
 ) -> Option<Vec<[f64; 2]>> {
-    Some(integrate(rows, p, pot, bet, &LEAVES[..5], deadline)?.opening)
+    if tree.observed {
+        return None;
+    }
+    Some(integrate(rows, p, tree, &LEAVES[..5], deadline)?.opening)
 }
 
 fn integrate(
     rows: &[Hand],
     p: &[[f64; K]; 4],
-    pot: u32,
-    bet: u32,
+    tree: Tree,
     leaves: &[Leaf],
     deadline: Instant,
 ) -> Option<Certificate> {
-    let mut opening_mass = vec![0.; rows.len()];
+    let mut opening_mass = if tree.observed {
+        Vec::new()
+    } else {
+        vec![0.; rows.len()]
+    };
     let mut bet_mass = 0.;
     let mut call_mass = 0.;
     let mut values = vec![[[0.; 2]; 4]; rows.len()];
@@ -212,11 +222,12 @@ fn integrate(
             _ => [0, 1],
         };
         let [a_live, b_live] = others.map(|s| l.active[s]);
-        let amount = if l.wager { u64::from(bet) } else { 0 };
-        let total = u64::from(pot) + amount * l.active.into_iter().filter(|&v| v).count() as u64;
-        let pa = share(total, hero, &[others[0]]);
-        let pb = share(total, hero, &[others[1]]);
-        let pab = share(total, hero, &others);
+        let amount = if l.wager { u64::from(tree.bet) } else { 0 };
+        let total =
+            u64::from(tree.pot) + amount * l.active.into_iter().filter(|&v| v).count() as u64;
+        let pa = share(total, hero, &[others[0]], tree.first_odd);
+        let pb = share(total, hero, &[others[1]], tree.first_odd);
+        let pab = share(total, hero, &others, tree.first_odd);
         let mut full = Factors::new();
         let mut low = Factors::new();
         let weights: Vec<_> = rows
@@ -271,8 +282,13 @@ fn integrate(
                 if a_live && b_live {
                     ev += pab * joint(TIE, TIE);
                 }
-                values[i][l.node][l.action] += ev / f64::from(pot) * rows[i].weight[hero];
-                if l.node == 0 && l.action == 0 {
+                values[i][l.node][l.action] += ev / f64::from(tree.pot) * rows[i].weight[hero];
+                if tree.observed && l.node == 1 {
+                    // The opener has already bet. Summing both responses of the
+                    // last seat gives unit reach for the first respondent's
+                    // counterfactual call, hence the entire joint chance mass.
+                    mass += all * rows[i].weight[hero];
+                } else if l.node == 0 && l.action == 0 {
                     opening_mass[i] = all * rows[i].weight[hero];
                     mass += opening_mass[i];
                 } else if l.node == 0 {
@@ -300,7 +316,7 @@ fn integrate(
     let mut gaps = [0.; 3];
     let mut by_bucket = [[[0.; 2]; K]; 4];
     for (h, v) in rows.iter().zip(values) {
-        for (n, [x, y]) in v.into_iter().enumerate() {
+        for (n, [x, y]) in v.into_iter().enumerate().skip(usize::from(tree.observed)) {
             gaps[ACTOR[n]] += x.max(y) - (x + p[n][h.bucket] * (y - x));
             by_bucket[n][h.bucket][0] += x;
             by_bucket[n][h.bucket][1] += y;

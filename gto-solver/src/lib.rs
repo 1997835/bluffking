@@ -587,6 +587,14 @@ fn solve_game(
     req: &SolveRequest,
     ctl: &SolveControl,
 ) -> Result<(PostFlopGame, CfrRun), SolveError> {
+    solve_game_with_lead(req, ctl, None)
+}
+
+fn solve_game_with_lead(
+    req: &SolveRequest,
+    ctl: &SolveControl,
+    root_lead: Option<i32>,
+) -> Result<(PostFlopGame, CfrRun), SolveError> {
     ctl.check_cancel()?;
     // Validate before constructing the game. The server also runs the same
     // checks before reserving a worker for an on-demand solve.
@@ -617,7 +625,21 @@ fn solve_game(
         merging_threshold: 0.1,
     };
 
-    let action_tree = ActionTree::new(tree_config).map_err(SolveError::Internal)?;
+    let mut action_tree = ActionTree::new(tree_config).map_err(SolveError::Internal)?;
+    if let Some(n) = root_lead {
+        if !(1..req.effective_stack).contains(&n) {
+            return Err(SolveError::InvalidStakes(
+                "root lead must be positive and below the effective stack".into(),
+            ));
+        }
+        // Insert this exact amount at OOP's first decision only. Rebuild the
+        // continuation and measure both players in the expanded game.
+        if !action_tree.available_actions().contains(&PfAction::Bet(n)) {
+            action_tree
+                .add_line(&[PfAction::Bet(n)])
+                .map_err(SolveError::Internal)?;
+        }
+    }
     // F7 (codex MED): a range with zero LIVE combos after the board removes its
     // cards (e.g. an OOP range of only `AsAh` on a board containing the As) is a
     // caller-input error, not an internal fault. The upstream `with_config`
@@ -662,13 +684,21 @@ fn solve_game(
     game.allocate_memory(false);
 
     let target = req.limits.target_exploitability_pct_of_pot * req.starting_pot as f32;
-    let run = run_cfr(&mut game, req.limits.max_iterations, target, ctl)?;
+    let cadence = if root_lead.is_some() {
+        ROOT_LEAD_CADENCE
+    } else {
+        10
+    };
+    let run = run_cfr(&mut game, req.limits.max_iterations, target, ctl, cadence)?;
 
     // Required before reading equity/EV/strategy at the (root) node.
     game.cache_normalized_weights();
 
     Ok((game, run))
 }
+
+/// Fixed convergence checkpoint for the additional root-lead branch.
+pub const ROOT_LEAD_CADENCE: u32 = 2;
 
 /// Outcome of [`run_cfr`].
 struct CfrRun {
@@ -692,6 +722,7 @@ fn run_cfr(
     max_iterations: u32,
     target: f32,
     ctl: &SolveControl,
+    cadence: u32,
 ) -> Result<CfrRun, SolveError> {
     let mut iterations: u32 = 0;
     let mut exploitability = f32::INFINITY;
@@ -720,7 +751,7 @@ fn run_cfr(
         iter_cost = iter_cost.max(started.elapsed());
         iterations += 1;
 
-        if iterations.is_multiple_of(10) {
+        if iterations.is_multiple_of(cadence) {
             ctl.check_cancel()?;
             let started = Instant::now();
             exploitability = compute_exploitability(&*game);

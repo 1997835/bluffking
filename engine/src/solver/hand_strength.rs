@@ -493,8 +493,5 @@ fn has_gutshot(bits: u16, hole_bits: u16) -> bool {
     for r in wheel_ranks.iter() {
         wheel_mask |= 1 << r;
     }
-    if (bits & wheel_mask).count_ones() == 4 && (wheel_mask & hole_bits) != 0 {
-        return true;
-    }
-    false
+    (bits & wheel_mask).count_ones() == 4 && (wheel_mask & hole_bits) != 0
 }

@@ -26,6 +26,7 @@ mod preflop_blueprint;
 pub(crate) mod river_model;
 mod shark;
 mod terminal;
+mod terminal_range;
 pub(crate) mod turn_model;
 pub use limp_reraise::*;
 mod seven_deuce;
