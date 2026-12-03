@@ -428,3 +428,145 @@ pub fn combine(ct: &Ct, shares: &[RistrettoPoint]) -> Option<u8> {
     let sum_d: RistrettoPoint = shares.iter().sum();
     card_id_from_point(&(ct.c2 - sum_d))
 }
+
+// ---------------------------------------------------------------------------
+// Tests — the OSS subset previously had zero coverage on this module. These
+// pin the end-to-end fairness property: a multi-party shuffled deck must open,
+// share-by-share, to a valid permutation of the canonical card alphabet.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod threshold_open_tests {
+    use super::*;
+    use crate::card_id::{contains, deck_size, first_id, PokerDeck};
+    use crate::crypto_real::shuffle::Shuffle;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+
+    fn three_party_setup() -> (Vec<DkgParty>, RistrettoPoint) {
+        let mut rng = ChaCha20Rng::seed_from_u64(2026);
+        let parties: Vec<DkgParty> = ["alice", "bob", "carol"]
+            .iter()
+            .map(|id| DkgParty::generate(*id, &mut rng))
+            .collect();
+        let joint_key: RistrettoPoint = parties.iter().map(|p| p.q_i).sum();
+        (parties, joint_key)
+    }
+
+    fn party_pubkeys(parties: &[DkgParty]) -> Vec<(String, RistrettoPoint)> {
+        parties
+            .iter()
+            .map(|p| (p.party_id.clone(), p.q_i))
+            .collect()
+    }
+
+    /// n-of-n threshold opening of a 3-party shuffled Hold'em deck: every share
+    /// verifies under its DKG public key, and combining them recovers exactly
+    /// the canonical 52-card alphabet (a permutation — the fairness contract).
+    #[test]
+    fn three_party_shuffle_opens_to_a_valid_permutation() {
+        let (parties, joint_key) = three_party_setup();
+        let pubkeys = party_pubkeys(&parties);
+
+        let starting = crate::crypto_real::ec::canonical_starting_deck();
+        let mut rng = ChaCha20Rng::seed_from_u64(7);
+        let shuffled = Shuffle::perform(starting, &joint_key, &mut rng);
+
+        let n = deck_size(PokerDeck::Holdem);
+        assert_eq!(shuffled.output.len(), n);
+
+        let mut opened: Vec<u8> = Vec::with_capacity(n);
+        for (k, ct) in shuffled.output.iter().enumerate() {
+            let idx = k as u32;
+            let mut share_points: Vec<RistrettoPoint> = Vec::with_capacity(parties.len());
+            for party in &parties {
+                let share = partial_decrypt(party, idx, ct, &mut rng);
+                // Every share must carry a valid DLEQ proof against its DKG Q_i.
+                verify_decryption_share(idx, ct, &pubkeys, &share)
+                    .unwrap_or_else(|e| panic!("share from {} rejected: {e}", party.party_id));
+                share_points.push(point_from_hex(&share.d_i).expect("share d_i hex"));
+            }
+            let id = combine(ct, &share_points)
+                .unwrap_or_else(|| panic!("card at output index {k} did not open to a card"));
+            assert!(
+                contains(PokerDeck::Holdem, id),
+                "opened id {id} at index {k} is outside the Hold'em alphabet"
+            );
+            opened.push(id);
+        }
+
+        // Distinct 52 ids inside the valid alphabet ⇒ a permutation.
+        opened.sort_unstable();
+        let distinct = opened.windows(2).all(|w| w[0] != w[1]);
+        assert!(
+            distinct && opened.len() == n,
+            "opened deck is not a permutation of the canonical alphabet"
+        );
+        assert_eq!(opened.first().copied(), Some(first_id(PokerDeck::Holdem)));
+    }
+
+    /// A share computed under a DIFFERENT secret (swapped between parties)
+    /// must fail its DLEQ proof, and combining it must not open a valid card.
+    #[test]
+    fn swapped_share_fails_dleq_and_cannot_open() {
+        let (parties, joint_key) = three_party_setup();
+        let pubkeys = party_pubkeys(&parties);
+
+        let starting = crate::crypto_real::ec::canonical_starting_deck();
+        let mut rng = ChaCha20Rng::seed_from_u64(11);
+        let shuffled = Shuffle::perform(starting, &joint_key, &mut rng);
+
+        let ct = &shuffled.output[0];
+        let s0 = partial_decrypt(&parties[0], 0, ct, &mut rng);
+        let s1 = partial_decrypt(&parties[1], 0, ct, &mut rng);
+
+        // Share signed by bob but CLAIMING alice's id: routing/proof mismatch.
+        let forged = DecryptionShare {
+            party_id: s0.party_id.clone(),
+            d_i: s1.d_i.clone(),
+            dleq: s1.dleq.clone(),
+            recovery: None,
+        };
+        let err = verify_decryption_share(0, ct, &pubkeys, &forged).unwrap_err();
+        assert!(
+            matches!(err, OpenError::BadProof(_)),
+            "unexpected error: {err}"
+        );
+
+        // Even bypassing proof checks, a share set that double-counts one
+        // party (x_b + x_b + x_c != Q) cannot open a valid card.
+        let wrong = point_from_hex(&s1.d_i).expect("s1 hex");
+        let third = partial_decrypt(&parties[2], 0, ct, &mut rng);
+        let third = point_from_hex(&third.d_i).expect("s2 hex");
+        assert!(
+            combine(ct, &[wrong, wrong, third]).is_none(),
+            "wrong-share combination must not open to a valid card"
+        );
+    }
+
+    /// The identity point is not a valid decryption share (defense-in-depth
+    /// rejection shared with the mp-wasm surface).
+    #[test]
+    fn identity_share_is_rejected() {
+        use curve25519_dalek::traits::Identity;
+
+        let (parties, joint_key) = three_party_setup();
+        let pubkeys = party_pubkeys(&parties);
+        let starting = crate::crypto_real::ec::canonical_starting_deck();
+        let mut rng = ChaCha20Rng::seed_from_u64(13);
+        let shuffled = Shuffle::perform(starting, &joint_key, &mut rng);
+
+        let ct = &shuffled.output[0];
+        let share = DecryptionShare {
+            party_id: parties[0].party_id.clone(),
+            d_i: point_to_hex(&RistrettoPoint::identity()),
+            dleq: None,
+            recovery: None,
+        };
+        let err = verify_decryption_share(0, ct, &pubkeys, &share).unwrap_err();
+        assert!(
+            matches!(err, OpenError::BadProof(_)),
+            "unexpected error: {err}"
+        );
+    }
+}
